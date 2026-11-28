@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">AirPods Controller</string>
+    <string name="tile_label">AirPods ANC</string>
+</resources>

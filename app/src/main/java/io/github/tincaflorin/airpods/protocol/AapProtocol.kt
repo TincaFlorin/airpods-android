@@ -1,0 +1,161 @@
+package io.github.tincaflorin.airpods.protocol
+
+/**
+ * Pure-Kotlin Apple Accessory Protocol (AAP) and BLE Proximity Pairing constants & parsers.
+ * Mirrors `protocol.py` from the Linux desktop controller with zero Android framework imports
+ * so all packet parsing can be unit-tested on the JVM.
+ */
+object AapProtocol {
+    const val AAP_PSM = 0x1001
+    const val APPLE_MANUFACTURER_ID = 0x004C
+
+    val BLE_PROXIMITY_PREFIX = byteArrayOf(0x07, 0x19)
+    val BATTERY_PACKET_HEADER = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x04, 0x00)
+    val EAR_DETECTION_HEADER = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x06, 0x00)
+    val MODE_PACKET_HEADER = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0D)
+    val CONVERSATION_PACKET_HEADER = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x28)
+    val HANDSHAKE_ACK_HEADER = byteArrayOf(0x01, 0x00, 0x04, 0x00)
+    val FEATURES_ACK_HEADER = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x2B, 0x00)
+
+    val HANDSHAKE_PACKET = byteArrayOf(
+        0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    )
+    val SET_FEATURES_PACKET = byteArrayOf(
+        0x04, 0x00, 0x04, 0x00, 0x4D, 0x00, 0xFF.toByte(), 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    )
+    val NOTIFY_REQ_PACKET = byteArrayOf(
+        0x04, 0x00, 0x04, 0x00, 0x0F, 0x00,
+        0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
+    )
+
+    const val POD_RIGHT = 2
+    const val POD_LEFT = 4
+    const val POD_CASE = 8
+
+    const val STATUS_CHARGING = 1
+    const val STATUS_DISCHARGING = 2
+    const val STATUS_DISCONNECTED = 4
+
+    const val EAR_IN_EAR = 0
+    const val EAR_OUT_OF_EAR = 1
+    const val EAR_IN_CASE = 2
+
+    enum class ListeningMode(val byteCode: Byte, val label: String) {
+        OFF(0x01, "Off"),
+        ANC(0x02, "ANC"),
+        TRANSPARENCY(0x03, "Transparency"),
+        ADAPTIVE(0x04, "Adaptive");
+
+        fun toControlPacket(): ByteArray = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0D, byteCode, 0x00, 0x00, 0x00,
+        )
+
+        fun next(): ListeningMode {
+            val all = entries
+            return all[(ordinal + 1) % all.size]
+        }
+
+        companion object {
+            fun fromByte(code: Byte): ListeningMode? =
+                entries.firstOrNull { it.byteCode == code }
+
+            fun fromLabel(label: String?): ListeningMode? =
+                entries.firstOrNull { it.label.equals(label, ignoreCase = true) }
+        }
+    }
+
+    data class PodEntry(val level: Int, val status: Int) {
+        val isCharging: Boolean get() = status == STATUS_CHARGING && level <= 100
+        val isDisconnected: Boolean get() = status == STATUS_DISCONNECTED || level > 100
+    }
+
+    data class BatterySnapshot(
+        val left: PodEntry? = null,
+        val right: PodEntry? = null,
+        val casePod: PodEntry? = null,
+        val isBle: Boolean = false,
+    )
+
+    fun conversationAwarenessPacket(enabled: Boolean): ByteArray = byteArrayOf(
+        0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x28, if (enabled) 0x01 else 0x02, 0x00, 0x00, 0x00,
+    )
+
+    fun bleNibbleToEntry(nibble: Int, chargingStatus: Int): PodEntry {
+        if (nibble > 10) return PodEntry(255, STATUS_DISCONNECTED)
+        return PodEntry(minOf(nibble * 10, 100), chargingStatus)
+    }
+
+    fun parseBleBattery(raw: ByteArray): BatterySnapshot? {
+        if (raw.size < 27 || !raw.startsWith(BLE_PROXIMITY_PREFIX)) return null
+
+        val b5 = raw[5].toInt() and 0xFF
+        val b6 = raw[6].toInt() and 0xFF
+        val b7 = raw[7].toInt() and 0xFF
+
+        val flipped = (b5 and 0x20) == 0
+        val podHi = (b6 ushr 4) and 0x0F
+        val podLo = b6 and 0x0F
+        val chgHi = if ((b7 and 0x20) != 0) STATUS_CHARGING else STATUS_DISCHARGING
+        val chgLo = if ((b7 and 0x10) != 0) STATUS_CHARGING else STATUS_DISCHARGING
+
+        val (leftLvl, leftChg) = if (flipped) podHi to chgHi else podLo to chgLo
+        val (rightLvl, rightChg) = if (flipped) podLo to chgLo else podHi to chgHi
+        val caseLvl = b7 and 0x0F
+        val caseChg = if ((b7 and 0x40) != 0) STATUS_CHARGING else STATUS_DISCHARGING
+
+        return BatterySnapshot(
+            left = bleNibbleToEntry(leftLvl, leftChg),
+            right = bleNibbleToEntry(rightLvl, rightChg),
+            casePod = bleNibbleToEntry(caseLvl, caseChg),
+            isBle = true,
+        )
+    }
+
+    fun parseAapBattery(data: ByteArray): BatterySnapshot? {
+        if (!data.startsWith(BATTERY_PACKET_HEADER) || data.size < 12) return null
+        val pods = mutableMapOf<Int, PodEntry>()
+        var i = 7
+        while (i <= data.size - 5) {
+            val podId = data[i].toInt() and 0xFF
+            val level = data[i + 2].toInt() and 0xFF
+            val status = data[i + 3].toInt() and 0xFF
+            pods[podId] = PodEntry(level, status)
+            i += 5
+        }
+        return BatterySnapshot(
+            left = pods[POD_LEFT],
+            right = pods[POD_RIGHT],
+            casePod = pods[POD_CASE],
+            isBle = false,
+        )
+    }
+
+    fun parseAapMode(data: ByteArray): ListeningMode? {
+        if (!data.startsWith(MODE_PACKET_HEADER) || data.size < 8) return null
+        return ListeningMode.fromByte(data[7])
+    }
+
+    fun parseAapEarDetection(data: ByteArray): Pair<Int, Int>? {
+        if (!data.startsWith(EAR_DETECTION_HEADER) || data.size < 8) return null
+        return (data[6].toInt() and 0xFF) to (data[7].toInt() and 0xFF)
+    }
+
+    fun parseAapConversationAwareness(data: ByteArray): Boolean? {
+        if (!data.startsWith(CONVERSATION_PACKET_HEADER) || data.size < 8) return null
+        return when (data[7].toInt() and 0xFF) {
+            1 -> true
+            2 -> false
+            else -> null
+        }
+    }
+
+    fun ByteArray.startsWith(prefix: ByteArray): Boolean {
+        if (size < prefix.size) return false
+        for (idx in prefix.indices) {
+            if (this[idx] != prefix[idx]) return false
+        }
+        return true
+    }
+}

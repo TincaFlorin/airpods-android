@@ -1,0 +1,387 @@
+package io.github.tincaflorin.airpods.service
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import io.github.tincaflorin.airpods.MainActivity
+import io.github.tincaflorin.airpods.bluetooth.BleBatteryScanner
+import io.github.tincaflorin.airpods.bluetooth.L2capAapClient
+import io.github.tincaflorin.airpods.bluetooth.L2capAapClient.ConnectionState
+import io.github.tincaflorin.airpods.data.AirPodsPreferences
+import io.github.tincaflorin.airpods.media.MediaPauseController
+import io.github.tincaflorin.airpods.protocol.AapProtocol
+import io.github.tincaflorin.airpods.protocol.AapProtocol.BatterySnapshot
+import io.github.tincaflorin.airpods.protocol.AapProtocol.ListeningMode
+import io.github.tincaflorin.airpods.protocol.AapProtocol.PodEntry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class PairedDevice(val mac: String, val name: String)
+
+data class AirPodsUiState(
+    val devices: List<PairedDevice> = emptyList(),
+    val selectedMac: String = "",
+    val connectionState: ConnectionState = ConnectionState.Disconnected,
+    val battery: BatterySnapshot? = null,
+    val activeMode: ListeningMode? = null,
+    val isModeCached: Boolean = false,
+    val conversationAwareness: Boolean = false,
+    val autoPauseEnabled: Boolean = true,
+    val lowBatteryAlertsEnabled: Boolean = true,
+)
+
+/**
+ * Shared state holder connecting `AirPodsService`, `MainActivity`, and `AirPodsTileService`.
+ */
+object AirPodsRuntime {
+    private val _state = MutableStateFlow(AirPodsUiState())
+    val state: StateFlow<AirPodsUiState> = _state.asStateFlow()
+
+    @Volatile
+    var serviceInstance: AirPodsService? = null
+
+    fun update(transform: (AirPodsUiState) -> AirPodsUiState) {
+        _state.update(transform)
+    }
+}
+
+/**
+ * Foreground service maintaining the L2CAP AAP connection, BLE battery fallback,
+ * ear-detection media auto-pause, low-battery alerts, and persistent Pixel notification.
+ */
+class AirPodsService : Service() {
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private lateinit var prefs: AirPodsPreferences
+    private lateinit var l2cap: L2capAapClient
+    private lateinit var bleScanner: BleBatteryScanner
+    private lateinit var mediaController: MediaPauseController
+    private lateinit var notificationManager: NotificationManager
+
+    private var lastCase: PodEntry? = null
+    private val lowNotifiedPods = mutableSetOf<Int>()
+
+    override fun onCreate() {
+        super.onCreate()
+        AirPodsRuntime.serviceInstance = this
+        notificationManager = getSystemService(NotificationManager::class.java)
+        createNotificationChannels()
+
+        val btAdapter = getSystemService(BluetoothManager::class.java)?.adapter
+        prefs = AirPodsPreferences(this)
+        l2cap = L2capAapClient(btAdapter, serviceScope)
+        bleScanner = BleBatteryScanner(btAdapter)
+        mediaController = MediaPauseController(this)
+
+        startForegroundNotification()
+        observePreferences()
+        observeTransport()
+        refreshDevicesAndConnect()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_CYCLE_MODE -> cycleMode()
+            ACTION_REFRESH -> refreshDevicesAndConnect()
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        AirPodsRuntime.serviceInstance = null
+        bleScanner.stop()
+        l2cap.disconnect()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun refreshDevicesAndConnect() {
+        val btAdapter = getSystemService(BluetoothManager::class.java)?.adapter
+        val paired = runCatching {
+            btAdapter?.bondedDevices.orEmpty()
+                .map { PairedDevice(it.address, it.name ?: it.address) }
+                .sortedBy { it.name.lowercase() }
+        }.getOrDefault(emptyList())
+
+        serviceScope.launch {
+            val savedMac = prefs.selectedMac.first()
+            val chosen = paired.firstOrNull { it.mac.equals(savedMac, ignoreCase = true) }
+                ?: paired.firstOrNull { it.name.contains("airpods", ignoreCase = true) }
+                ?: paired.firstOrNull()
+
+            AirPodsRuntime.update { it.copy(devices = paired, selectedMac = chosen?.mac.orEmpty()) }
+            chosen?.let { selectDevice(it.mac, force = false) }
+        }
+    }
+
+    fun selectDevice(mac: String, force: Boolean = true) {
+        if (mac.isBlank()) return
+        serviceScope.launch {
+            prefs.setSelectedMac(mac)
+            val savedMode = prefs.getSavedMode(mac)
+            AirPodsRuntime.update {
+                it.copy(
+                    selectedMac = mac,
+                    activeMode = savedMode,
+                    isModeCached = savedMode != null && !l2cap.isConnected(),
+                )
+            }
+            l2cap.connect(mac, force = force)
+            if (!l2cap.isConnected()) bleScanner.start()
+        }
+    }
+
+    fun selectMode(mode: ListeningMode) {
+        if (l2cap.sendPacket(mode.toControlPacket())) {
+            applyMode(mode, persist = true)
+        }
+    }
+
+    fun cycleMode() {
+        val next = AirPodsRuntime.state.value.activeMode?.next() ?: ListeningMode.ANC
+        selectMode(next)
+    }
+
+    fun setConversationAwareness(enabled: Boolean) {
+        if (l2cap.sendPacket(AapProtocol.conversationAwarenessPacket(enabled))) {
+            AirPodsRuntime.update { it.copy(conversationAwareness = enabled) }
+        }
+    }
+
+    fun setAutoPause(enabled: Boolean) {
+        serviceScope.launch { prefs.setAutoPauseEnabled(enabled) }
+    }
+
+    fun setLowBatteryAlerts(enabled: Boolean) {
+        serviceScope.launch { prefs.setLowBatteryAlertsEnabled(enabled) }
+    }
+
+    private fun observePreferences() {
+        serviceScope.launch {
+            prefs.autoPauseEnabled.collect { enabled ->
+                AirPodsRuntime.update { it.copy(autoPauseEnabled = enabled) }
+            }
+        }
+        serviceScope.launch {
+            prefs.lowBatteryAlertsEnabled.collect { enabled ->
+                AirPodsRuntime.update { it.copy(lowBatteryAlertsEnabled = enabled) }
+            }
+        }
+    }
+
+    private fun observeTransport() {
+        serviceScope.launch {
+            l2cap.connectionState.collect { connState ->
+                val connected = connState is ConnectionState.Connected
+                if (connected) {
+                    bleScanner.stop()
+                } else {
+                    mediaController.reset()
+                    bleScanner.start()
+                }
+                AirPodsRuntime.update {
+                    it.copy(
+                        connectionState = connState,
+                        isModeCached = it.activeMode != null && !connected,
+                    )
+                }
+                updatePersistentNotification()
+            }
+        }
+        serviceScope.launch {
+            l2cap.battery.collect { snapshot -> handleBattery(snapshot) }
+        }
+        serviceScope.launch {
+            bleScanner.battery.collect { snapshot ->
+                if (!l2cap.isConnected()) handleBattery(snapshot)
+            }
+        }
+        serviceScope.launch {
+            l2cap.mode.collect { mode -> applyMode(mode, persist = true) }
+        }
+        serviceScope.launch {
+            l2cap.earDetection.collect { ears ->
+                mediaController.onEarDetection(ears, AirPodsRuntime.state.value.autoPauseEnabled)
+            }
+        }
+        serviceScope.launch {
+            l2cap.conversationAwareness.collect { enabled ->
+                AirPodsRuntime.update { it.copy(conversationAwareness = enabled) }
+            }
+        }
+    }
+
+    private fun applyMode(mode: ListeningMode, persist: Boolean) {
+        AirPodsRuntime.update {
+            it.copy(activeMode = mode, isModeCached = !l2cap.isConnected())
+        }
+        if (persist) {
+            val mac = AirPodsRuntime.state.value.selectedMac
+            if (mac.isNotBlank()) {
+                serviceScope.launch { prefs.saveMode(mac, mode) }
+            }
+        }
+        updatePersistentNotification()
+    }
+
+    private fun handleBattery(snapshot: BatterySnapshot) {
+        val rawCase = snapshot.casePod
+        val resolvedCase = if (rawCase != null && !rawCase.isDisconnected) {
+            lastCase = rawCase
+            rawCase
+        } else {
+            lastCase?.let { PodEntry(it.level, AapProtocol.STATUS_DISCHARGING) }
+        }
+        val resolved = snapshot.copy(casePod = resolvedCase)
+        AirPodsRuntime.update { it.copy(battery = resolved) }
+        checkLowBattery(resolved)
+        updatePersistentNotification()
+    }
+
+    private fun checkLowBattery(snapshot: BatterySnapshot) {
+        val pods = listOf(
+            Triple(AapProtocol.POD_LEFT, "Left", snapshot.left),
+            Triple(AapProtocol.POD_RIGHT, "Right", snapshot.right),
+            Triple(AapProtocol.POD_CASE, "Case", snapshot.casePod),
+        )
+        for ((podId, label, entry) in pods) {
+            if (entry == null || entry.isDisconnected) continue
+            if (entry.isCharging || entry.level > LOW_BATTERY_RESET_THRESHOLD) {
+                lowNotifiedPods.remove(podId)
+                continue
+            }
+            if (entry.level <= LOW_BATTERY_THRESHOLD && lowNotifiedPods.add(podId)) {
+                if (AirPodsRuntime.state.value.lowBatteryAlertsEnabled) {
+                    postLowBatteryAlert(podId, label, entry.level)
+                }
+            }
+        }
+    }
+
+    private fun createNotificationChannels() {
+        val statusChannel = NotificationChannel(
+            CHANNEL_STATUS,
+            "AirPods Status",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "Persistent AirPods battery and active listening mode"
+        }
+        val alertChannel = NotificationChannel(
+            CHANNEL_ALERTS,
+            "Low Battery Alerts",
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = "Alerts when AirPods or charging case drop to 20% or below"
+        }
+        notificationManager.createNotificationChannel(statusChannel)
+        notificationManager.createNotificationChannel(alertChannel)
+    }
+
+    private fun startForegroundNotification() {
+        val notification = buildStatusNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_STATUS_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            )
+        } else {
+            startForeground(NOTIFICATION_STATUS_ID, notification)
+        }
+    }
+
+    private fun updatePersistentNotification() {
+        notificationManager.notify(NOTIFICATION_STATUS_ID, buildStatusNotification())
+    }
+
+    private fun buildStatusNotification(): Notification {
+        val st = AirPodsRuntime.state.value
+        val modeLabel = st.activeMode?.label ?: "—"
+        val battText = st.battery?.let { b ->
+            val fmt = { name: String, p: PodEntry? ->
+                when {
+                    p == null || p.isDisconnected -> "$name: —"
+                    p.isCharging -> "$name: ${p.level}% ⚡"
+                    else -> "$name: ${p.level}%"
+                }
+            }
+            "${fmt("L", b.left)} · ${fmt("R", b.right)} · ${fmt("Case", b.casePod)}"
+        } ?: when (val c = st.connectionState) {
+            is ConnectionState.Waiting -> c.reason
+            ConnectionState.Connecting -> "Connecting…"
+            ConnectionState.Connected -> "Connected — awaiting battery"
+            ConnectionState.Disconnected -> "Disconnected"
+        }
+
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val cycleIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, AirPodsService::class.java).setAction(ACTION_CYCLE_MODE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_STATUS)
+            .setSmallIcon(android.R.drawable.stat_sys_headset)
+            .setContentTitle("AirPods · $modeLabel")
+            .setContentText(battText)
+            .setContentIntent(openIntent)
+            .addAction(0, "Cycle Mode", cycleIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
+    private fun postLowBatteryAlert(podId: Int, label: String, level: Int) {
+        val notification = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setContentTitle("AirPods Low Battery")
+            .setContentText("$label battery is at $level%.")
+            .setAutoCancel(true)
+            .build()
+        notificationManager.notify(NOTIFICATION_ALERT_BASE_ID + podId, notification)
+    }
+
+    companion object {
+        const val ACTION_CYCLE_MODE = "io.github.tincaflorin.airpods.CYCLE_MODE"
+        const val ACTION_REFRESH = "io.github.tincaflorin.airpods.REFRESH"
+
+        private const val CHANNEL_STATUS = "airpods_status"
+        private const val CHANNEL_ALERTS = "airpods_alerts"
+        private const val NOTIFICATION_STATUS_ID = 1001
+        private const val NOTIFICATION_ALERT_BASE_ID = 2000
+        private const val LOW_BATTERY_THRESHOLD = 20
+        private const val LOW_BATTERY_RESET_THRESHOLD = 25
+
+        fun start(context: Context) {
+            val intent = Intent(context, AirPodsService::class.java)
+            context.startForegroundService(intent)
+        }
+    }
+}
