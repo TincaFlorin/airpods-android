@@ -34,6 +34,7 @@ import io.github.tincaflorin.airpods.bluetooth.L2capAapClient.ConnectionState
 import io.github.tincaflorin.airpods.data.AirPodsPreferences
 import io.github.tincaflorin.airpods.media.MediaPauseController
 import io.github.tincaflorin.airpods.protocol.AapProtocol
+import io.github.tincaflorin.airpods.protocol.AapProtocol.AirPodsModel
 import io.github.tincaflorin.airpods.protocol.AapProtocol.BatterySnapshot
 import io.github.tincaflorin.airpods.protocol.AapProtocol.ListeningMode
 import io.github.tincaflorin.airpods.protocol.AapProtocol.PodEntry
@@ -54,6 +55,7 @@ data class PairedDevice(val mac: String, val name: String)
 data class AirPodsUiState(
     val devices: List<PairedDevice> = emptyList(),
     val selectedMac: String = "",
+    val detectedModel: AirPodsModel = AirPodsModel.UNKNOWN,
     val connectionState: ConnectionState = ConnectionState.Disconnected,
     val battery: BatterySnapshot? = null,
     val activeMode: ListeningMode? = null,
@@ -94,6 +96,7 @@ class AirPodsService : Service() {
     private var lastCase: PodEntry? = null
     private val lowNotifiedPods = mutableSetOf<Int>()
     private var receiverRegistered = false
+    private var modelConfirmedByL2cap = false
 
     private val bluetoothReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -220,26 +223,39 @@ class AirPodsService : Service() {
         serviceScope.launch {
             val switchingDevice = !mac.equals(AirPodsRuntime.state.value.selectedMac, ignoreCase = true)
             prefs.setSelectedMac(mac)
+            val deviceName = AirPodsRuntime.state.value.devices
+                .firstOrNull { it.mac.equals(mac, ignoreCase = true) }
+                ?.name
             val savedMode = prefs.getSavedMode(mac)
+            val savedModel = prefs.getSavedModel(mac)
+                ?: AapProtocol.inferModelFromDeviceName(deviceName)
+                ?: AirPodsModel.UNKNOWN
+            val effectiveMode = savedMode?.takeIf { it in savedModel.supportedModes }
             if (switchingDevice) {
                 lastCase = null
                 lowNotifiedPods.clear()
+                modelConfirmedByL2cap = false
             }
             l2cap.connect(mac, force = force)
             AirPodsRuntime.update {
                 it.copy(
                     selectedMac = mac,
+                    detectedModel = if (switchingDevice || it.detectedModel == AirPodsModel.UNKNOWN) savedModel else it.detectedModel,
                     battery = if (switchingDevice) null else it.battery,
                     conversationAwareness = if (switchingDevice) false else it.conversationAwareness,
-                    activeMode = savedMode,
-                    isModeCached = savedMode != null && !l2cap.isConnected(),
+                    activeMode = effectiveMode,
+                    isModeCached = effectiveMode != null && !l2cap.isConnected(),
                 )
             }
             if (!l2cap.isConnected()) bleScanner.start()
+            updatePersistentNotification()
+            requestTileRefresh()
         }
     }
 
     fun selectMode(mode: ListeningMode) {
+        val model = AirPodsRuntime.state.value.detectedModel
+        if (mode !in model.supportedModes) return
         serviceScope.launch {
             if (l2cap.sendPacketSuspend(mode.toControlPacket())) {
                 applyMode(mode, persist = true)
@@ -248,11 +264,13 @@ class AirPodsService : Service() {
     }
 
     fun cycleMode() {
-        val next = AirPodsRuntime.state.value.activeMode?.next() ?: ListeningMode.ANC
+        val state = AirPodsRuntime.state.value
+        val next = state.detectedModel.nextSupportedMode(state.activeMode) ?: return
         selectMode(next)
     }
 
     fun setConversationAwareness(enabled: Boolean) {
+        if (!AirPodsRuntime.state.value.detectedModel.supportsConversationAwareness) return
         serviceScope.launch {
             if (l2cap.sendPacketSuspend(AapProtocol.conversationAwarenessPacket(enabled))) {
                 AirPodsRuntime.update { it.copy(conversationAwareness = enabled) }
@@ -323,6 +341,33 @@ class AirPodsService : Service() {
                 AirPodsRuntime.update { it.copy(conversationAwareness = enabled) }
             }
         }
+        serviceScope.launch {
+            l2cap.deviceModel.collect { model -> applyModel(model) }
+        }
+    }
+
+    private fun applyModel(model: AirPodsModel) {
+        modelConfirmedByL2cap = true
+        val mac = AirPodsRuntime.state.value.selectedMac
+        if (AirPodsRuntime.state.value.detectedModel != model) {
+            Log.d("AirPodsService", "Detected AirPods model: ${model.displayName}")
+            AirPodsRuntime.update {
+                it.copy(
+                    detectedModel = model,
+                    activeMode = it.activeMode?.takeIf { m -> m in model.supportedModes },
+                    conversationAwareness = if (model.supportsConversationAwareness) {
+                        it.conversationAwareness
+                    } else {
+                        false
+                    },
+                )
+            }
+            updatePersistentNotification()
+            requestTileRefresh()
+        }
+        if (mac.isNotBlank()) {
+            serviceScope.launch { prefs.saveModel(mac, model) }
+        }
     }
 
     private fun applyMode(mode: ListeningMode, persist: Boolean) {
@@ -367,17 +412,33 @@ class AirPodsService : Service() {
             lastCase?.let { PodEntry(it.level, AapProtocol.STATUS_DISCHARGING) }
         }
         val resolved = snapshot.copy(casePod = resolvedCase)
-        AirPodsRuntime.update { it.copy(battery = resolved) }
+        AirPodsRuntime.update { current ->
+            val updatedModel = if (
+                !modelConfirmedByL2cap &&
+                snapshot.isBle &&
+                snapshot.detectedModel != null &&
+                current.detectedModel == AirPodsModel.UNKNOWN
+            ) {
+                snapshot.detectedModel
+            } else {
+                current.detectedModel
+            }
+            current.copy(battery = resolved, detectedModel = updatedModel)
+        }
         checkLowBattery(resolved)
         updatePersistentNotification()
     }
 
     private fun checkLowBattery(snapshot: BatterySnapshot) {
-        val pods = listOf(
-            Triple(AapProtocol.POD_LEFT, "Left", snapshot.left),
-            Triple(AapProtocol.POD_RIGHT, "Right", snapshot.right),
-            Triple(AapProtocol.POD_CASE, "Case", snapshot.casePod),
-        )
+        val pods = if (AirPodsRuntime.state.value.detectedModel.isHeadset) {
+            listOf(Triple(AapProtocol.POD_HEADSET, "Headset", snapshot.resolveHeadset()))
+        } else {
+            listOf(
+                Triple(AapProtocol.POD_LEFT, "Left", snapshot.left),
+                Triple(AapProtocol.POD_RIGHT, "Right", snapshot.right),
+                Triple(AapProtocol.POD_CASE, "Case", snapshot.casePod),
+            )
+        }
         for ((podId, label, entry) in pods) {
             if (entry == null || entry.isDisconnected) continue
             if (entry.isCharging || entry.level > LOW_BATTERY_RESET_THRESHOLD) {
@@ -430,6 +491,7 @@ class AirPodsService : Service() {
 
     private fun buildStatusNotification(): Notification {
         val st = AirPodsRuntime.state.value
+        val modelName = st.detectedModel.displayName
         val modeLabel = st.activeMode?.label ?: "—"
         val battText = st.battery?.let { b ->
             val fmt = { name: String, p: PodEntry? ->
@@ -439,7 +501,11 @@ class AirPodsService : Service() {
                     else -> "$name: ${p.level}%"
                 }
             }
-            "${fmt("L", b.left)} · ${fmt("R", b.right)} · ${fmt("Case", b.casePod)}"
+            if (st.detectedModel.isHeadset) {
+                fmt("Battery", b.resolveHeadset())
+            } else {
+                "${fmt("L", b.left)} · ${fmt("R", b.right)} · ${fmt("Case", b.casePod)}"
+            }
         } ?: when (val c = st.connectionState) {
             is ConnectionState.Waiting -> c.reason
             ConnectionState.Connecting -> "Connecting…"
@@ -460,15 +526,18 @@ class AirPodsService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_STATUS)
+        val title = if (st.detectedModel.supportsNoiseControl) "$modelName · $modeLabel" else modelName
+        val builder = NotificationCompat.Builder(this, CHANNEL_STATUS)
             .setSmallIcon(android.R.drawable.stat_sys_headset)
-            .setContentTitle("AirPods · $modeLabel")
+            .setContentTitle(title)
             .setContentText(battText)
             .setContentIntent(openIntent)
-            .addAction(0, "Cycle Mode", cycleIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .build()
+        if (st.detectedModel.supportsNoiseControl) {
+            builder.addAction(0, "Cycle Mode", cycleIntent)
+        }
+        return builder.build()
     }
 
     private fun postLowBatteryAlert(podId: Int, label: String, level: Int) {

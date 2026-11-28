@@ -24,34 +24,49 @@ class AirPodsTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val service = AirPodsRuntime.serviceInstance
+        val st = AirPodsRuntime.state.value
         if (service != null) {
-            service.cycleMode()
+            if (st.detectedModel.supportsNoiseControl) {
+                service.cycleMode()
+            } else {
+                openMainActivity()
+            }
         } else if (AirPodsService.hasConnectPermission(this)) {
             AirPodsService.start(this)
         } else {
-            val intent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val pending = PendingIntent.getActivity(
-                    this,
-                    0,
-                    intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                )
-                startActivityAndCollapse(pending)
-            } else {
-                @Suppress("DEPRECATION")
-                startActivityAndCollapse(intent)
-            }
+            openMainActivity()
         }
         refreshTile()
+    }
+
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun openMainActivity() {
+        val intent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val pending = PendingIntent.getActivity(
+                this,
+                0,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            startActivityAndCollapse(pending)
+        } else {
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(intent)
+        }
     }
 
     private fun refreshTile() {
         val tile = qsTile ?: return
         val st = AirPodsRuntime.state.value
         val connected = st.connectionState is ConnectionState.Connected
-        tile.label = "AirPods"
-        tile.subtitle = st.activeMode?.label ?: if (connected) "Connected" else "Disconnected"
+        tile.label = st.detectedModel.displayName
+        tile.subtitle = when {
+            !st.detectedModel.supportsNoiseControl -> if (connected) "Connected" else "Disconnected"
+            st.activeMode != null -> st.activeMode.label
+            connected -> "Connected"
+            else -> "Disconnected"
+        }
         tile.state = if (connected) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.updateTile()
     }

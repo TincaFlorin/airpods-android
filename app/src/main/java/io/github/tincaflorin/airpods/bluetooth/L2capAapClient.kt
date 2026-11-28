@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothSocket
 import android.os.Build
 import android.util.Log
 import io.github.tincaflorin.airpods.protocol.AapProtocol
+import io.github.tincaflorin.airpods.protocol.AapProtocol.AirPodsModel
 import io.github.tincaflorin.airpods.protocol.AapProtocol.BatterySnapshot
 import io.github.tincaflorin.airpods.protocol.AapProtocol.ListeningMode
 import io.github.tincaflorin.airpods.protocol.AapProtocol.startsWith
@@ -61,6 +62,9 @@ class L2capAapClient(
 
     private val _conversationAwareness = MutableSharedFlow<Boolean>(extraBufferCapacity = 8)
     val conversationAwareness: SharedFlow<Boolean> = _conversationAwareness.asSharedFlow()
+
+    private val _deviceModel = MutableSharedFlow<AirPodsModel>(extraBufferCapacity = 4)
+    val deviceModel: SharedFlow<AirPodsModel> = _deviceModel.asSharedFlow()
 
     private val connectSeq = AtomicInteger(0)
     private val reconnectSignal = Channel<Unit>(Channel.CONFLATED)
@@ -306,7 +310,7 @@ class L2capAapClient(
 
     private fun readLoop(socket: BluetoothSocket, seq: Int) {
         val input = socket.inputStream
-        val buf = ByteArray(1024)
+        val buf = ByteArray(2048)
         while (connectSeq.get() == seq) {
             val read = input.read(buf)
             if (read <= 0) break
@@ -347,6 +351,10 @@ class L2capAapClient(
         AapProtocol.parseAapConversationAwareness(data)?.let {
             Log.d(TAG, "AAP conversation awareness: $it")
             _conversationAwareness.tryEmit(it)
+        }
+        AapProtocol.parseAapMetadataModel(data)?.let {
+            Log.d(TAG, "AAP metadata model: $it")
+            _deviceModel.tryEmit(it)
         }
     }
 

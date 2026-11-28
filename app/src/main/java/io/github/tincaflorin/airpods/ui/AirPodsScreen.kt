@@ -55,6 +55,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import io.github.tincaflorin.airpods.bluetooth.L2capAapClient.ConnectionState
 import io.github.tincaflorin.airpods.protocol.AapProtocol
+import io.github.tincaflorin.airpods.protocol.AapProtocol.AirPodsModel
 import io.github.tincaflorin.airpods.protocol.AapProtocol.BatterySnapshot
 import io.github.tincaflorin.airpods.protocol.AapProtocol.ListeningMode
 import io.github.tincaflorin.airpods.protocol.AapProtocol.PodEntry
@@ -173,79 +174,90 @@ fun AirPodsScreen(
                 }
             }
 
-            // Left / Right / Case Battery Cards
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+            // Battery Cards (Headset vs Left / Right / Case)
+            if (state.detectedModel.isHeadset) {
                 BatteryCard(
-                    title = "Left",
-                    entry = state.battery?.left,
-                    modifier = Modifier.weight(1f),
+                    title = state.detectedModel.displayName,
+                    entry = state.battery?.resolveHeadset(),
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                BatteryCard(
-                    title = "Right",
-                    entry = state.battery?.right,
-                    modifier = Modifier.weight(1f),
-                )
-                BatteryCard(
-                    title = "Case",
-                    entry = state.battery?.casePod,
-                    modifier = Modifier.weight(1f),
-                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    BatteryCard(
+                        title = "Left",
+                        entry = state.battery?.left,
+                        modifier = Modifier.weight(1f),
+                    )
+                    BatteryCard(
+                        title = "Right",
+                        entry = state.battery?.right,
+                        modifier = Modifier.weight(1f),
+                    )
+                    BatteryCard(
+                        title = "Case",
+                        entry = state.battery?.casePod,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
 
             val isL2capConnected = state.connectionState is ConnectionState.Connected
+            val supportedModes = state.detectedModel.supportedModes
 
-            // Listening Mode Segmented Control
-            ElevatedCard(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+            // Listening Mode Segmented Control (hidden on non-ANC AirPods)
+            if (state.detectedModel.supportsNoiseControl) {
+                ElevatedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(24.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(
-                            "Noise Control",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        val modeSubtitle = when {
-                            state.activeMode == null -> "Unknown"
-                            state.isModeCached -> "${state.activeMode.label} (Last known)"
-                            else -> state.activeMode.label
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "Noise Control",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            val modeSubtitle = when {
+                                state.activeMode == null -> "Unknown"
+                                state.isModeCached -> "${state.activeMode.label} (Last known)"
+                                else -> state.activeMode.label
+                            }
+                            Text(
+                                modeSubtitle,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
                         }
-                        Text(
-                            modeSubtitle,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
 
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        ListeningMode.entries.forEachIndexed { idx, mode ->
-                            SegmentedButton(
-                                selected = state.activeMode == mode,
-                                enabled = isL2capConnected,
-                                onClick = { onSelectMode(mode) },
-                                shape = SegmentedButtonDefaults.itemShape(
-                                    index = idx,
-                                    count = ListeningMode.entries.size,
-                                ),
-                                icon = {},
-                            ) {
-                                Text(
-                                    mode.label,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            supportedModes.forEachIndexed { idx, mode ->
+                                SegmentedButton(
+                                    selected = state.activeMode == mode,
+                                    enabled = isL2capConnected,
+                                    onClick = { onSelectMode(mode) },
+                                    shape = SegmentedButtonDefaults.itemShape(
+                                        index = idx,
+                                        count = supportedModes.size,
+                                    ),
+                                    icon = {},
+                                ) {
+                                    Text(
+                                        mode.label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
                             }
                         }
                     }
@@ -258,14 +270,16 @@ fun AirPodsScreen(
                 shape = RoundedCornerShape(24.dp),
             ) {
                 Column {
-                    SettingSwitchRow(
-                        title = "Conversation Awareness",
-                        subtitle = "Lowers media volume when you start speaking",
-                        checked = state.conversationAwareness,
-                        enabled = isL2capConnected,
-                        onCheckedChange = onToggleConversationAwareness,
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    if (state.detectedModel.supportsConversationAwareness) {
+                        SettingSwitchRow(
+                            title = "Conversation Awareness",
+                            subtitle = "Lowers media volume when you start speaking",
+                            checked = state.conversationAwareness,
+                            enabled = isL2capConnected,
+                            onCheckedChange = onToggleConversationAwareness,
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    }
                     SettingSwitchRow(
                         title = "Auto-pause on ear removal",
                         subtitle = "Pauses media when an earbud leaves your ear",
@@ -275,7 +289,11 @@ fun AirPodsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SettingSwitchRow(
                         title = "Low battery alerts",
-                        subtitle = "Notify when Left, Right, or Case reaches 20%",
+                        subtitle = if (state.detectedModel.isHeadset) {
+                            "Notify when Headset reaches 20%"
+                        } else {
+                            "Notify when Left, Right, or Case reaches 20%"
+                        },
                         checked = state.lowBatteryAlertsEnabled,
                         onCheckedChange = onToggleLowBatteryAlerts,
                     )
@@ -289,24 +307,33 @@ fun AirPodsScreen(
 
 @Composable
 private fun ConnectionStatusPill(state: AirPodsUiState) {
+    val modelSuffix = if (state.detectedModel != AirPodsModel.UNKNOWN) {
+        " · ${state.detectedModel.displayName}"
+    } else {
+        ""
+    }
     val (label, containerColor, contentColor) = when (val conn = state.connectionState) {
         ConnectionState.Connected -> Triple(
-            if (state.battery?.isBle == true) "Connected · BLE preview" else "Connected · AAP L2CAP",
+            if (state.battery?.isBle == true) {
+                "Connected · BLE preview$modelSuffix"
+            } else {
+                "Connected · AAP L2CAP$modelSuffix"
+            },
             MaterialTheme.colorScheme.primaryContainer,
             MaterialTheme.colorScheme.onPrimaryContainer,
         )
         ConnectionState.Connecting -> Triple(
-            "Connecting to AirPods…",
+            "Connecting to AirPods…$modelSuffix",
             MaterialTheme.colorScheme.secondaryContainer,
             MaterialTheme.colorScheme.onSecondaryContainer,
         )
         is ConnectionState.Waiting -> Triple(
-            if (state.battery?.isBle == true) "${conn.reason} · BLE active" else conn.reason,
+            if (state.battery?.isBle == true) "${conn.reason} · BLE active$modelSuffix" else "${conn.reason}$modelSuffix",
             MaterialTheme.colorScheme.surfaceContainerHighest,
             MaterialTheme.colorScheme.onSurfaceVariant,
         )
         ConnectionState.Disconnected -> Triple(
-            "Disconnected",
+            "Disconnected$modelSuffix",
             MaterialTheme.colorScheme.surfaceContainerHighest,
             MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -422,6 +449,7 @@ fun AirPodsScreenConnectedPreview() {
             state = AirPodsUiState(
                 devices = listOf(PairedDevice("04:9D:05:F1:33:3E", "Florin's AirPods Pro")),
                 selectedMac = "04:9D:05:F1:33:3E",
+                detectedModel = AirPodsModel.AIRPODS_PRO_2,
                 connectionState = ConnectionState.Connected,
                 battery = BatterySnapshot(
                     left = PodEntry(82, AapProtocol.STATUS_DISCHARGING),

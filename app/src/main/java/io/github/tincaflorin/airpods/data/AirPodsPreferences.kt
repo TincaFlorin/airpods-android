@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import io.github.tincaflorin.airpods.protocol.AapProtocol.AirPodsModel
 import io.github.tincaflorin.airpods.protocol.AapProtocol.ListeningMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -23,6 +24,9 @@ class AirPodsPreferences(private val context: Context) {
     private fun modeKey(mac: String) =
         stringPreferencesKey("mode_${mac.uppercase().replace(":", "_")}")
 
+    private fun modelKey(mac: String) =
+        stringPreferencesKey("model_${mac.uppercase().replace(":", "_")}")
+
     val selectedMac: Flow<String?> = context.airPodsDataStore.data.map { it[selectedMacKey] }
     val autoPauseEnabled: Flow<Boolean> =
         context.airPodsDataStore.data.map { it[autoPauseKey] ?: true }
@@ -39,6 +43,19 @@ class AirPodsPreferences(private val context: Context) {
         if (mac.isBlank()) return
         context.airPodsDataStore.edit { prefs ->
             prefs[modeKey(mac)] = mode.label
+        }
+    }
+
+    suspend fun getSavedModel(mac: String): AirPodsModel? {
+        if (mac.isBlank()) return null
+        val name = context.airPodsDataStore.data.first()[modelKey(mac)]
+        return AirPodsModel.fromName(name)
+    }
+
+    suspend fun saveModel(mac: String, model: AirPodsModel) {
+        if (mac.isBlank() || model == AirPodsModel.UNKNOWN) return
+        context.airPodsDataStore.edit { prefs ->
+            prefs[modelKey(mac)] = model.name
         }
     }
 
