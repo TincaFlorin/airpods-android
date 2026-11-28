@@ -6,13 +6,24 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import io.github.tincaflorin.airpods.MainActivity
 import io.github.tincaflorin.airpods.bluetooth.BleBatteryScanner
 import io.github.tincaflorin.airpods.bluetooth.L2capAapClient
@@ -23,6 +34,7 @@ import io.github.tincaflorin.airpods.protocol.AapProtocol
 import io.github.tincaflorin.airpods.protocol.AapProtocol.BatterySnapshot
 import io.github.tincaflorin.airpods.protocol.AapProtocol.ListeningMode
 import io.github.tincaflorin.airpods.protocol.AapProtocol.PodEntry
+import io.github.tincaflorin.airpods.tile.AirPodsTileService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -78,6 +90,45 @@ class AirPodsService : Service() {
 
     private var lastCase: PodEntry? = null
     private val lowNotifiedPods = mutableSetOf<Int>()
+    private var receiverRegistered = false
+
+    private val bluetoothReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                        BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
+                            bleScanner.stop()
+                            l2cap.onBluetoothDisabled()
+                        }
+                        BluetoothAdapter.STATE_ON -> {
+                            bleScanner.stop()
+                            refreshDevicesAndConnect()
+                        }
+                    }
+                    return
+                }
+            }
+            val device = intent?.let {
+                IntentCompat.getParcelableExtra(it, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+            } ?: return
+            val mac = device.address ?: return
+            when (intent.action) {
+                BluetoothDevice.ACTION_ACL_CONNECTED -> l2cap.onBluetoothConnected(mac)
+                BluetoothDevice.ACTION_ACL_DISCONNECTED -> l2cap.onAclDisconnected(mac)
+                BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+                BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
+                    val state = intent.getIntExtra(
+                        BluetoothProfile.EXTRA_STATE,
+                        BluetoothProfile.STATE_DISCONNECTED,
+                    )
+                    if (state == BluetoothProfile.STATE_CONNECTED) {
+                        l2cap.onBluetoothConnected(mac)
+                    }
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -92,6 +143,7 @@ class AirPodsService : Service() {
         mediaController = MediaPauseController(this)
 
         startForegroundNotification()
+        registerBluetoothReceiver()
         observePreferences()
         observeTransport()
         refreshDevicesAndConnect()
@@ -109,10 +161,26 @@ class AirPodsService : Service() {
 
     override fun onDestroy() {
         AirPodsRuntime.serviceInstance = null
+        if (receiverRegistered) {
+            runCatching { unregisterReceiver(bluetoothReceiver) }
+            receiverRegistered = false
+        }
         bleScanner.stop()
         l2cap.disconnect()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun registerBluetoothReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+        }
+        ContextCompat.registerReceiver(this, bluetoothReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        receiverRegistered = true
     }
 
     @SuppressLint("MissingPermission")
@@ -138,23 +206,32 @@ class AirPodsService : Service() {
     fun selectDevice(mac: String, force: Boolean = true) {
         if (mac.isBlank()) return
         serviceScope.launch {
+            val switchingDevice = !mac.equals(AirPodsRuntime.state.value.selectedMac, ignoreCase = true)
             prefs.setSelectedMac(mac)
             val savedMode = prefs.getSavedMode(mac)
+            if (switchingDevice) {
+                lastCase = null
+                lowNotifiedPods.clear()
+            }
+            l2cap.connect(mac, force = force)
             AirPodsRuntime.update {
                 it.copy(
                     selectedMac = mac,
+                    battery = if (switchingDevice) null else it.battery,
+                    conversationAwareness = if (switchingDevice) false else it.conversationAwareness,
                     activeMode = savedMode,
                     isModeCached = savedMode != null && !l2cap.isConnected(),
                 )
             }
-            l2cap.connect(mac, force = force)
             if (!l2cap.isConnected()) bleScanner.start()
         }
     }
 
     fun selectMode(mode: ListeningMode) {
-        if (l2cap.sendPacket(mode.toControlPacket())) {
-            applyMode(mode, persist = true)
+        serviceScope.launch {
+            if (l2cap.sendPacketSuspend(mode.toControlPacket())) {
+                applyMode(mode, persist = true)
+            }
         }
     }
 
@@ -164,8 +241,10 @@ class AirPodsService : Service() {
     }
 
     fun setConversationAwareness(enabled: Boolean) {
-        if (l2cap.sendPacket(AapProtocol.conversationAwarenessPacket(enabled))) {
-            AirPodsRuntime.update { it.copy(conversationAwareness = enabled) }
+        serviceScope.launch {
+            if (l2cap.sendPacketSuspend(AapProtocol.conversationAwarenessPacket(enabled))) {
+                AirPodsRuntime.update { it.copy(conversationAwareness = enabled) }
+            }
         }
     }
 
@@ -207,6 +286,7 @@ class AirPodsService : Service() {
                     )
                 }
                 updatePersistentNotification()
+                requestTileRefresh()
             }
         }
         serviceScope.launch {
@@ -223,6 +303,7 @@ class AirPodsService : Service() {
         serviceScope.launch {
             l2cap.earDetection.collect { ears ->
                 mediaController.onEarDetection(ears, AirPodsRuntime.state.value.autoPauseEnabled)
+                handleEarDetectionCharging(ears)
             }
         }
         serviceScope.launch {
@@ -243,6 +324,25 @@ class AirPodsService : Service() {
             }
         }
         updatePersistentNotification()
+        requestTileRefresh()
+    }
+
+    private fun requestTileRefresh() {
+        runCatching {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, AirPodsTileService::class.java),
+            )
+        }
+    }
+
+    private fun handleEarDetectionCharging(ears: Pair<Int, Int>) {
+        val currentBattery = AirPodsRuntime.state.value.battery ?: return
+        val updated = AapProtocol.clearPodChargingIfOutOfCase(currentBattery, ears) ?: return
+        AirPodsRuntime.update { it.copy(battery = updated) }
+        checkLowBattery(updated)
+        updatePersistentNotification()
+        l2cap.requestStatusRefresh()
     }
 
     private fun handleBattery(snapshot: BatterySnapshot) {

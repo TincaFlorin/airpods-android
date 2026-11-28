@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioManager
 import android.os.SystemClock
 import android.view.KeyEvent
+import io.github.tincaflorin.airpods.protocol.AapProtocol.EAR_IN_CASE
 import io.github.tincaflorin.airpods.protocol.AapProtocol.EAR_IN_EAR
 import io.github.tincaflorin.airpods.protocol.AapProtocol.EAR_OUT_OF_EAR
 
@@ -20,8 +21,11 @@ class MediaPauseController(context: Context) {
         val (primary, secondary) = ears
         val bothIn = primary == EAR_IN_EAR && secondary == EAR_IN_EAR
         val anyIn = primary == EAR_IN_EAR || secondary == EAR_IN_EAR
+        val bothInCase = primary == EAR_IN_CASE && secondary == EAR_IN_CASE
 
-        if (autoPauseEnabled) {
+        if (!autoPauseEnabled) {
+            pausedByUs = false
+        } else {
             val prev = lastEars
             if (prev == null) {
                 val halfRemoved = (primary == EAR_IN_EAR && secondary == EAR_OUT_OF_EAR) ||
@@ -35,6 +39,9 @@ class MediaPauseController(context: Context) {
                 } else if ((!prevBothIn && bothIn) || (!prevAnyIn && anyIn)) {
                     resumeIfPausedByUs()
                 }
+            }
+            if (bothInCase) {
+                pausedByUs = false
             }
         }
         lastEars = ears

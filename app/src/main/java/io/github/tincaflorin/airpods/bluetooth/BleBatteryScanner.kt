@@ -30,12 +30,17 @@ class BleBatteryScanner(private val adapter: BluetoothAdapter?) {
                 ?: return
             AapProtocol.parseBleBattery(mfg)?.let { _battery.tryEmit(it) }
         }
+
+        override fun onScanFailed(errorCode: Int) {
+            scanning = false
+        }
     }
 
     @SuppressLint("MissingPermission")
     fun start() {
         if (scanning) return
-        val scanner = adapter?.bluetoothLeScanner ?: return
+        if (adapter?.isEnabled != true) return
+        val scanner = adapter.bluetoothLeScanner ?: return
         val filter = ScanFilter.Builder()
             .setManufacturerData(
                 AapProtocol.APPLE_MANUFACTURER_ID,
@@ -44,7 +49,7 @@ class BleBatteryScanner(private val adapter: BluetoothAdapter?) {
             )
             .build()
         val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+            .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
             .build()
         runCatching {
             scanner.startScan(listOf(filter), settings, callback)

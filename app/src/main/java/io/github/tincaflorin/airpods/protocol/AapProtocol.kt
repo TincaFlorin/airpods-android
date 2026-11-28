@@ -16,6 +16,7 @@ object AapProtocol {
     val CONVERSATION_PACKET_HEADER = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x28)
     val HANDSHAKE_ACK_HEADER = byteArrayOf(0x01, 0x00, 0x04, 0x00)
     val FEATURES_ACK_HEADER = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x2B, 0x00)
+    private val AAP_PACKET_PREFIX = byteArrayOf(0x04, 0x00, 0x04, 0x00)
 
     val HANDSHAKE_PACKET = byteArrayOf(
         0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00,
@@ -115,9 +116,11 @@ object AapProtocol {
 
     fun parseAapBattery(data: ByteArray): BatterySnapshot? {
         if (!data.startsWith(BATTERY_PACKET_HEADER) || data.size < 12) return null
+        val count = data[6].toInt() and 0xFF
+        val limit = if (count > 0) minOf(data.size, 7 + count * 5) else data.size
         val pods = mutableMapOf<Int, PodEntry>()
         var i = 7
-        while (i <= data.size - 5) {
+        while (i <= limit - 5) {
             val podId = data[i].toInt() and 0xFF
             val level = data[i + 2].toInt() and 0xFF
             val status = data[i + 3].toInt() and 0xFF
@@ -131,6 +134,75 @@ object AapProtocol {
             isBle = false,
         )
     }
+
+    /**
+     * Clears stale pod `STATUS_CHARGING` flags when ear detection confirms both earbuds are
+     * physically out of the case (`EAR_IN_EAR` or `EAR_OUT_OF_EAR`), leaving case charging intact.
+     */
+    fun clearPodChargingIfOutOfCase(
+        snapshot: BatterySnapshot,
+        ears: Pair<Int, Int>,
+    ): BatterySnapshot? {
+        if (!isOutOfCase(ears.first) || !isOutOfCase(ears.second)) return null
+        val leftNeedsClear = snapshot.left?.isCharging == true
+        val rightNeedsClear = snapshot.right?.isCharging == true
+        if (!leftNeedsClear && !rightNeedsClear) return null
+        return snapshot.copy(
+            left = if (leftNeedsClear) snapshot.left!!.copy(status = STATUS_DISCHARGING) else snapshot.left,
+            right = if (rightNeedsClear) snapshot.right!!.copy(status = STATUS_DISCHARGING) else snapshot.right,
+        )
+    }
+
+    /**
+     * Splits coalesced AAP frames from a single L2CAP read into individual packet slices.
+     */
+    fun splitAapPackets(data: ByteArray): List<ByteArray> {
+        if (data.isEmpty()) return emptyList()
+        if (!hasPacketHeaderAt(data, 0)) return listOf(data)
+
+        val packets = mutableListOf<ByteArray>()
+        var offset = 0
+        while (offset < data.size) {
+            val knownLen = expectedFrameLength(data, offset)
+            val nextOffset = if (
+                knownLen != null &&
+                offset + knownLen <= data.size &&
+                (offset + knownLen == data.size || hasPacketHeaderAt(data, offset + knownLen))
+            ) {
+                offset + knownLen
+            } else {
+                findNextPacketHeader(data, offset + 4) ?: data.size
+            }
+            packets.add(data.copyOfRange(offset, nextOffset))
+            offset = nextOffset
+        }
+        return packets
+    }
+
+    private fun isOutOfCase(earState: Int): Boolean =
+        earState == EAR_IN_EAR || earState == EAR_OUT_OF_EAR
+
+    private fun expectedFrameLength(data: ByteArray, offset: Int): Int? = when {
+        data.startsWithAt(BATTERY_PACKET_HEADER, offset) && offset + 7 <= data.size -> {
+            val count = data[offset + 6].toInt() and 0xFF
+            if (count > 0) 7 + count * 5 else null
+        }
+        data.startsWithAt(EAR_DETECTION_HEADER, offset) -> 8
+        data.startsWithAt(MODE_PACKET_HEADER, offset) ||
+            data.startsWithAt(CONVERSATION_PACKET_HEADER, offset) -> 11
+        else -> null
+    }
+
+    private fun findNextPacketHeader(data: ByteArray, fromIndex: Int): Int? {
+        for (i in fromIndex..data.size - 4) {
+            if (hasPacketHeaderAt(data, i)) return i
+        }
+        return null
+    }
+
+    private fun hasPacketHeaderAt(data: ByteArray, offset: Int): Boolean =
+        data.startsWithAt(AAP_PACKET_PREFIX, offset) ||
+            data.startsWithAt(HANDSHAKE_ACK_HEADER, offset)
 
     fun parseAapMode(data: ByteArray): ListeningMode? {
         if (!data.startsWith(MODE_PACKET_HEADER) || data.size < 8) return null
@@ -151,10 +223,12 @@ object AapProtocol {
         }
     }
 
-    fun ByteArray.startsWith(prefix: ByteArray): Boolean {
-        if (size < prefix.size) return false
+    fun ByteArray.startsWith(prefix: ByteArray): Boolean = startsWithAt(prefix, 0)
+
+    private fun ByteArray.startsWithAt(prefix: ByteArray, offset: Int): Boolean {
+        if (offset < 0 || size - offset < prefix.size) return false
         for (idx in prefix.indices) {
-            if (this[idx] != prefix[idx]) return false
+            if (this[offset + idx] != prefix[idx]) return false
         }
         return true
     }

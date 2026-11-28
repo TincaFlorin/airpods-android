@@ -1,6 +1,7 @@
 package io.github.tincaflorin.airpods
 
 import io.github.tincaflorin.airpods.protocol.AapProtocol
+import io.github.tincaflorin.airpods.protocol.AapProtocol.BatterySnapshot
 import io.github.tincaflorin.airpods.protocol.AapProtocol.ListeningMode
 import io.github.tincaflorin.airpods.protocol.AapProtocol.PodEntry
 import org.junit.Assert.assertEquals
@@ -75,5 +76,64 @@ class AapProtocolTest {
             false,
             AapProtocol.parseAapConversationAwareness(AapProtocol.conversationAwarenessPacket(false)),
         )
+    }
+
+    @Test
+    fun splitAapPacketsExtractsCoalescedEarAndBatteryFrames() {
+        val handshakeAck = byteArrayOf(0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00)
+        val earOut = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x06, 0x00,
+            AapProtocol.EAR_IN_EAR.toByte(), AapProtocol.EAR_OUT_OF_EAR.toByte(),
+        )
+        val batteryDischarging = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03,
+            0x04, 0x01, 0x55, 0x02, 0x01,
+            0x02, 0x01, 0x5A, 0x02, 0x01,
+            0x08, 0x01, 0x30, 0x01, 0x01,
+        )
+        val mode = ListeningMode.ANC.toControlPacket()
+        val coalesced = handshakeAck + earOut + batteryDischarging + mode
+
+        val frames = AapProtocol.splitAapPackets(coalesced)
+        assertEquals(4, frames.size)
+        assertEquals(
+            AapProtocol.EAR_IN_EAR to AapProtocol.EAR_OUT_OF_EAR,
+            AapProtocol.parseAapEarDetection(frames[1]),
+        )
+        val batt = AapProtocol.parseAapBattery(frames[2])!!
+        assertEquals(PodEntry(85, AapProtocol.STATUS_DISCHARGING), batt.left)
+        assertEquals(PodEntry(90, AapProtocol.STATUS_DISCHARGING), batt.right)
+        assertEquals(PodEntry(48, AapProtocol.STATUS_CHARGING), batt.casePod)
+        assertEquals(ListeningMode.ANC, AapProtocol.parseAapMode(frames[3]))
+    }
+
+    @Test
+    fun clearPodChargingWhenBothEarbudsAreOutOfCase() {
+        val chargingSnapshot = BatterySnapshot(
+            left = PodEntry(95, AapProtocol.STATUS_CHARGING),
+            right = PodEntry(98, AapProtocol.STATUS_CHARGING),
+            casePod = PodEntry(60, AapProtocol.STATUS_CHARGING),
+            isBle = false,
+        )
+
+        // Still in case: keep charging state
+        assertNull(
+            AapProtocol.clearPodChargingIfOutOfCase(
+                chargingSnapshot,
+                AapProtocol.EAR_IN_EAR to AapProtocol.EAR_IN_CASE,
+            ),
+        )
+
+        // Both taken out of case: clear pod charging, keep case charging untouched
+        val cleared = AapProtocol.clearPodChargingIfOutOfCase(
+            chargingSnapshot,
+            AapProtocol.EAR_IN_EAR to AapProtocol.EAR_OUT_OF_EAR,
+        )!!
+        assertEquals(PodEntry(95, AapProtocol.STATUS_DISCHARGING), cleared.left)
+        assertEquals(PodEntry(98, AapProtocol.STATUS_DISCHARGING), cleared.right)
+        assertEquals(PodEntry(60, AapProtocol.STATUS_CHARGING), cleared.casePod)
+        assertFalse(cleared.left!!.isCharging)
+        assertFalse(cleared.right!!.isCharging)
+        assertTrue(cleared.casePod!!.isCharging)
     }
 }
