@@ -6,6 +6,7 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.util.Log
 import io.github.tincaflorin.airpods.protocol.AapProtocol
 import io.github.tincaflorin.airpods.protocol.AapProtocol.BatterySnapshot
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -32,6 +33,7 @@ class BleBatteryScanner(private val adapter: BluetoothAdapter?) {
         }
 
         override fun onScanFailed(errorCode: Int) {
+            Log.w(TAG, "BLE scan failed: errorCode=$errorCode")
             scanning = false
         }
     }
@@ -54,6 +56,9 @@ class BleBatteryScanner(private val adapter: BluetoothAdapter?) {
         runCatching {
             scanner.startScan(listOf(filter), settings, callback)
             scanning = true
+            Log.d(TAG, "Started BLE battery fallback scan")
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to start BLE scan: ${err.message}")
         }
     }
 
@@ -61,10 +66,12 @@ class BleBatteryScanner(private val adapter: BluetoothAdapter?) {
     fun stop() {
         if (!scanning) return
         scanning = false
+        Log.d(TAG, "Stopped BLE battery fallback scan")
         runCatching { adapter?.bluetoothLeScanner?.stopScan(callback) }
     }
 
     companion object {
+        private const val TAG = "AirPodsBle"
         private const val BLE_MIN_RSSI = -75
     }
 }

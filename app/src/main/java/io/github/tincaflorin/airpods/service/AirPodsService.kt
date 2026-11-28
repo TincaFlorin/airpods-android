@@ -21,6 +21,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.service.quicksettings.TileService
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
@@ -114,7 +115,7 @@ class AirPodsService : Service() {
             } ?: return
             val mac = device.address ?: return
             when (intent.action) {
-                BluetoothDevice.ACTION_ACL_CONNECTED -> l2cap.onBluetoothConnected(mac)
+                BluetoothDevice.ACTION_ACL_CONNECTED -> l2cap.onBluetoothConnected(mac, settle = true)
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> l2cap.onAclDisconnected(mac)
                 BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
                 BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
@@ -123,7 +124,7 @@ class AirPodsService : Service() {
                         BluetoothProfile.STATE_DISCONNECTED,
                     )
                     if (state == BluetoothProfile.STATE_CONNECTED) {
-                        l2cap.onBluetoothConnected(mac)
+                        l2cap.onBluetoothConnected(mac, settle = false)
                     }
                 }
             }
@@ -339,6 +340,7 @@ class AirPodsService : Service() {
     private fun handleEarDetectionCharging(ears: Pair<Int, Int>) {
         val currentBattery = AirPodsRuntime.state.value.battery ?: return
         val updated = AapProtocol.clearPodChargingIfOutOfCase(currentBattery, ears) ?: return
+        Log.d("AirPodsService", "Cleared stale pod charging from ear detection: $ears")
         AirPodsRuntime.update { it.copy(battery = updated) }
         checkLowBattery(updated)
         updatePersistentNotification()

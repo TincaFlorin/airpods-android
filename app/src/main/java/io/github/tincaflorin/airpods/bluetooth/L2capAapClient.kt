@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import android.os.Build
+import android.util.Log
 import io.github.tincaflorin.airpods.protocol.AapProtocol
 import io.github.tincaflorin.airpods.protocol.AapProtocol.BatterySnapshot
 import io.github.tincaflorin.airpods.protocol.AapProtocol.ListeningMode
@@ -66,7 +67,8 @@ class L2capAapClient(
     private val writeLock = Any()
     private val handshakeLock = Any()
     private var ioJob: Job? = null
-    private var handshakeFallbackJob: Job? = null
+    private var handshakeWatchdogJob: Job? = null
+    private var notifyFallbackJob: Job? = null
 
     @Volatile
     private var activeSocket: BluetoothSocket? = null
@@ -75,10 +77,16 @@ class L2capAapClient(
     private var connectingSocket: BluetoothSocket? = null
 
     @Volatile
+    private var handshakeAcked = false
+
+    @Volatile
     private var featuresSent = false
 
     @Volatile
     private var notifySent = false
+
+    @Volatile
+    private var aclSettlePending = false
 
     @Volatile
     var targetMac: String = ""
@@ -90,7 +98,7 @@ class L2capAapClient(
         }
     }
 
-    fun isConnected(): Boolean = activeSocket?.isConnected == true
+    fun isConnected(): Boolean = activeSocket?.isConnected == true && handshakeAcked
 
     @SuppressLint("MissingPermission")
     fun connect(mac: String, force: Boolean = false) {
@@ -105,6 +113,7 @@ class L2capAapClient(
         ioJob?.cancel()
 
         ioJob = scope.launch(Dispatchers.IO) {
+            var wasDisconnected = false
             while (isActive && connectSeq.get() == seq) {
                 val device = runCatching { adapter?.getRemoteDevice(mac) }.getOrNull()
                 if (device == null) {
@@ -112,9 +121,33 @@ class L2capAapClient(
                     return@launch
                 }
 
+                if (adapter?.isEnabled == false) {
+                    wasDisconnected = true
+                    _connectionState.value = ConnectionState.Waiting("Bluetooth is off")
+                    withTimeoutOrNull(DISCONNECTED_POLL_MS) { reconnectSignal.receive() }
+                    continue
+                }
+
+                val linkConnected = isDeviceConnected(device)
+                if (linkConnected == false) {
+                    wasDisconnected = true
+                    _connectionState.value =
+                        ConnectionState.Waiting("Waiting for AirPods (case closed / disconnected)")
+                    withTimeoutOrNull(DISCONNECTED_POLL_MS) { reconnectSignal.receive() }
+                    continue
+                }
+
+                if (wasDisconnected || aclSettlePending) {
+                    aclSettlePending = false
+                    wasDisconnected = false
+                    delay(ACL_SETTLE_DELAY_MS)
+                    if (connectSeq.get() != seq || isDeviceConnected(device) == false) continue
+                }
+
                 _connectionState.value = ConnectionState.Connecting
                 var socket: BluetoothSocket? = null
                 try {
+                    Log.d(TAG, "Opening L2CAP 0x1001 to $mac")
                     socket = openL2capSocket(device)
                     connectingSocket = socket
                     socket.connect()
@@ -126,19 +159,23 @@ class L2capAapClient(
                     }
 
                     activeSocket = socket
+                    handshakeAcked = false
                     featuresSent = false
                     notifySent = false
-                    _connectionState.value = ConnectionState.Connected
 
-                    sendPacket(AapProtocol.HANDSHAKE_PACKET)
-                    scheduleHandshakeFallback(seq)
-                    readLoop(socket, seq)
+                    Log.d(TAG, "L2CAP socket connected; sending AAP handshake")
+                    if (sendPacket(AapProtocol.HANDSHAKE_PACKET)) {
+                        scheduleHandshakeWatchdog(seq, socket)
+                        readLoop(socket, seq)
+                    }
                     if (connectSeq.get() == seq) {
+                        Log.d(TAG, "L2CAP readLoop ended; scheduling reconnect")
                         _connectionState.value = ConnectionState.Waiting("Disconnected — reconnecting...")
                     }
                 } catch (err: Throwable) {
                     if (connectSeq.get() == seq) {
                         val detail = err.message.orEmpty()
+                        Log.w(TAG, "L2CAP connect/read error: ${err.javaClass.simpleName}: $detail")
                         val reason = when {
                             detail.contains("closed", ignoreCase = true) ||
                                 detail.contains("timeout", ignoreCase = true) ||
@@ -153,8 +190,10 @@ class L2capAapClient(
                         _connectionState.value = ConnectionState.Waiting(reason)
                     }
                 } finally {
-                    handshakeFallbackJob?.cancel()
+                    handshakeWatchdogJob?.cancel()
+                    notifyFallbackJob?.cancel()
                     connectingSocket = null
+                    handshakeAcked = false
                     if (activeSocket === socket) {
                         activeSocket = null
                     }
@@ -169,8 +208,12 @@ class L2capAapClient(
         }
     }
 
-    fun onBluetoothConnected(mac: String) {
+    fun onBluetoothConnected(mac: String, settle: Boolean = false) {
         if (!mac.equals(targetMac, ignoreCase = true) || isConnected()) return
+        Log.d(TAG, "Bluetooth link connected for $mac (settle=$settle)")
+        if (settle) {
+            aclSettlePending = true
+        }
         if (ioJob?.isActive == true) {
             reconnectSignal.trySend(Unit)
         } else {
@@ -180,13 +223,17 @@ class L2capAapClient(
 
     fun onAclDisconnected(mac: String) {
         if (!mac.equals(targetMac, ignoreCase = true)) return
-        if (isConnected()) {
+        Log.d(TAG, "ACL disconnected for $mac")
+        aclSettlePending = false
+        if (activeSocket != null || connectingSocket != null) {
             closeSocket()
             _connectionState.value = ConnectionState.Waiting("Waiting for AirPods (case closed / disconnected)")
         }
     }
 
     fun onBluetoothDisabled() {
+        Log.d(TAG, "Bluetooth disabled")
+        aclSettlePending = false
         closeSocket()
         _connectionState.value = ConnectionState.Waiting("Bluetooth is off")
     }
@@ -209,6 +256,10 @@ class L2capAapClient(
     }
 
     suspend fun sendPacketSuspend(packet: ByteArray): Boolean = withContext(Dispatchers.IO) {
+        if (!isConnected()) {
+            Log.w(TAG, "Ignoring control write while AAP is not ready")
+            return@withContext false
+        }
         sendPacket(packet)
     }
 
@@ -220,16 +271,32 @@ class L2capAapClient(
                 sock.outputStream.flush()
             }
             true
-        } catch (_: IOException) {
+        } catch (err: IOException) {
+            Log.w(TAG, "L2CAP write failed: ${err.message}")
             closeSocket()
             _connectionState.value = ConnectionState.Waiting("Disconnected — reconnecting...")
             false
         }
     }
 
-    private fun scheduleHandshakeFallback(seq: Int) {
-        handshakeFallbackJob?.cancel()
-        handshakeFallbackJob = scope.launch(Dispatchers.IO) {
+    private fun scheduleHandshakeWatchdog(seq: Int, socket: BluetoothSocket) {
+        handshakeWatchdogJob?.cancel()
+        handshakeWatchdogJob = scope.launch(Dispatchers.IO) {
+            delay(HANDSHAKE_RETRY_MS)
+            if (connectSeq.get() != seq || handshakeAcked || activeSocket !== socket) return@launch
+            Log.d(TAG, "Retrying AAP handshake")
+            sendPacket(AapProtocol.HANDSHAKE_PACKET)
+
+            delay(HANDSHAKE_TIMEOUT_MS)
+            if (connectSeq.get() != seq || handshakeAcked || activeSocket !== socket) return@launch
+            Log.w(TAG, "AAP handshake timed out; resetting L2CAP socket")
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun scheduleNotifyFallback(seq: Int) {
+        notifyFallbackJob?.cancel()
+        notifyFallbackJob = scope.launch(Dispatchers.IO) {
             delay(HANDSHAKE_FALLBACK_MS)
             if (connectSeq.get() == seq && isConnected()) {
                 ensureNotifyReq()
@@ -244,23 +311,43 @@ class L2capAapClient(
             val read = input.read(buf)
             if (read <= 0) break
             val data = buf.copyOf(read)
-            AapProtocol.splitAapPackets(data).forEach(::handlePacket)
+            AapProtocol.splitAapPackets(data).forEach { frame ->
+                handlePacket(frame, seq)
+            }
         }
     }
 
-    private fun handlePacket(data: ByteArray) {
+    private fun handlePacket(data: ByteArray, seq: Int) {
         if (data.startsWith(AapProtocol.HANDSHAKE_ACK_HEADER)) {
+            Log.d(TAG, "Received AAP handshake ACK")
+            handshakeAcked = true
+            handshakeWatchdogJob?.cancel()
+            _connectionState.value = ConnectionState.Connected
             sendFeatures()
+            scheduleNotifyFallback(seq)
             return
         }
         if (data.startsWith(AapProtocol.FEATURES_ACK_HEADER)) {
+            Log.d(TAG, "Received AAP features ACK")
             ensureNotifyReq()
             return
         }
-        AapProtocol.parseAapBattery(data)?.let { _battery.tryEmit(it) }
-        AapProtocol.parseAapMode(data)?.let { _mode.tryEmit(it) }
-        AapProtocol.parseAapEarDetection(data)?.let { _earDetection.tryEmit(it) }
-        AapProtocol.parseAapConversationAwareness(data)?.let { _conversationAwareness.tryEmit(it) }
+        AapProtocol.parseAapBattery(data)?.let {
+            Log.d(TAG, "AAP battery: L=${it.left} R=${it.right} Case=${it.casePod}")
+            _battery.tryEmit(it)
+        }
+        AapProtocol.parseAapMode(data)?.let {
+            Log.d(TAG, "AAP mode: $it")
+            _mode.tryEmit(it)
+        }
+        AapProtocol.parseAapEarDetection(data)?.let {
+            Log.d(TAG, "AAP ear detection: $it")
+            _earDetection.tryEmit(it)
+        }
+        AapProtocol.parseAapConversationAwareness(data)?.let {
+            Log.d(TAG, "AAP conversation awareness: $it")
+            _conversationAwareness.tryEmit(it)
+        }
     }
 
     private fun sendFeatures() {
@@ -271,12 +358,13 @@ class L2capAapClient(
             }
         }
         if (shouldSend) {
+            Log.d(TAG, "Sending AAP SET_FEATURES")
             sendPacket(AapProtocol.SET_FEATURES_PACKET)
         }
     }
 
     private fun ensureNotifyReq() {
-        handshakeFallbackJob?.cancel()
+        notifyFallbackJob?.cancel()
         sendFeatures()
         val shouldSend = synchronized(handshakeLock) {
             if (notifySent || !isConnected()) false else {
@@ -285,9 +373,15 @@ class L2capAapClient(
             }
         }
         if (shouldSend) {
+            Log.d(TAG, "Sending AAP NOTIFY_REQ")
             sendPacket(AapProtocol.NOTIFY_REQ_PACKET)
         }
     }
+
+    private fun isDeviceConnected(device: BluetoothDevice): Boolean? = runCatching {
+        val method = BluetoothDevice::class.java.getMethod("isConnected")
+        method.invoke(device) as? Boolean
+    }.getOrNull()
 
     private fun openL2capSocket(device: BluetoothDevice): BluetoothSocket {
         // Android 16 QPR3+ / 17+ expose Classic L2CAP PSM sockets internally on BluetoothDevice
@@ -302,7 +396,9 @@ class L2capAapClient(
     }
 
     private fun closeSocket() {
-        handshakeFallbackJob?.cancel()
+        handshakeWatchdogJob?.cancel()
+        notifyFallbackJob?.cancel()
+        handshakeAcked = false
         runCatching { connectingSocket?.close() }
         connectingSocket = null
         runCatching { activeSocket?.close() }
@@ -310,7 +406,12 @@ class L2capAapClient(
     }
 
     companion object {
+        private const val TAG = "AirPodsL2cap"
         private const val RETRY_INTERVAL_MS = 3_000L
+        private const val DISCONNECTED_POLL_MS = 10_000L
+        private const val ACL_SETTLE_DELAY_MS = 500L
+        private const val HANDSHAKE_RETRY_MS = 1_000L
+        private const val HANDSHAKE_TIMEOUT_MS = 2_000L
         private const val HANDSHAKE_FALLBACK_MS = 400L
     }
 }
