@@ -42,6 +42,7 @@ object AapProtocol {
     const val EAR_IN_EAR = 0
     const val EAR_OUT_OF_EAR = 1
     const val EAR_IN_CASE = 2
+    const val EAR_DISCONNECTED = 3
 
     enum class ListeningMode(val byteCode: Byte, val label: String) {
         OFF(0x01, "Off"),
@@ -117,7 +118,8 @@ object AapProtocol {
     fun parseAapBattery(data: ByteArray): BatterySnapshot? {
         if (!data.startsWith(BATTERY_PACKET_HEADER) || data.size < 12) return null
         val count = data[6].toInt() and 0xFF
-        val limit = if (count > 0) minOf(data.size, 7 + count * 5) else data.size
+        if (count == 0) return null
+        val limit = minOf(data.size, 7 + count * 5)
         val pods = mutableMapOf<Int, PodEntry>()
         var i = 7
         while (i <= limit - 5) {
@@ -127,6 +129,7 @@ object AapProtocol {
             pods[podId] = PodEntry(level, status)
             i += 5
         }
+        if (pods.isEmpty()) return null
         return BatterySnapshot(
             left = pods[POD_LEFT],
             right = pods[POD_RIGHT],

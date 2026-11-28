@@ -42,7 +42,7 @@ Run from the repository root. Set `ANDROID_HOME` if `local.properties` is not pr
   - Exposes live state via `AirPodsRuntime.state` (`StateFlow<AirPodsUiState>`).
   - Syncs Quick Settings tile via `TileService.requestListeningState`.
 - `app/src/main/java/io/github/tincaflorin/airpods/media/MediaPauseController.kt`
-  - Dispatches `KEYCODE_MEDIA_PAUSE` / `KEYCODE_MEDIA_PLAY` on ear-detection transitions (`EAR_IN_EAR`, `EAR_OUT_OF_EAR`, `EAR_IN_CASE`).
+  - Dispatches `KEYCODE_MEDIA_PAUSE` / `KEYCODE_MEDIA_PLAY` on ear-detection transitions (`EAR_IN_EAR`, `EAR_OUT_OF_EAR`, `EAR_IN_CASE`, `EAR_DISCONNECTED`).
 - `app/src/main/java/io/github/tincaflorin/airpods/data/AirPodsPreferences.kt`
   - Jetpack DataStore persistence for selected MAC, per-MAC listening mode, auto-pause, and low-battery alerts.
 - `app/src/main/java/io/github/tincaflorin/airpods/MainActivity.kt` & `ui/AirPodsScreen.kt`

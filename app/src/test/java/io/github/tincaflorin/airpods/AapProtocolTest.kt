@@ -116,11 +116,22 @@ class AapProtocolTest {
             isBle = false,
         )
 
-        // Still in case: keep charging state
+        // Still in case or closed case (EAR_DISCONNECTED): keep charging state
         assertNull(
             AapProtocol.clearPodChargingIfOutOfCase(
                 chargingSnapshot,
                 AapProtocol.EAR_IN_EAR to AapProtocol.EAR_IN_CASE,
+            ),
+        )
+        assertNull(
+            AapProtocol.clearPodChargingIfOutOfCase(
+                chargingSnapshot,
+                AapProtocol.EAR_IN_EAR to AapProtocol.EAR_DISCONNECTED,
+            ),
+        )
+        assertNull(
+            AapProtocol.parseAapBattery(
+                byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
             ),
         )
 

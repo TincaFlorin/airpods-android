@@ -195,6 +195,8 @@ fun AirPodsScreen(
                 )
             }
 
+            val isL2capConnected = state.connectionState is ConnectionState.Connected
+
             // Listening Mode Segmented Control
             ElevatedCard(
                 modifier = Modifier.fillMaxWidth(),
@@ -230,6 +232,7 @@ fun AirPodsScreen(
                         ListeningMode.entries.forEachIndexed { idx, mode ->
                             SegmentedButton(
                                 selected = state.activeMode == mode,
+                                enabled = isL2capConnected,
                                 onClick = { onSelectMode(mode) },
                                 shape = SegmentedButtonDefaults.itemShape(
                                     index = idx,
@@ -259,6 +262,7 @@ fun AirPodsScreen(
                         title = "Conversation Awareness",
                         subtitle = "Lowers media volume when you start speaking",
                         checked = state.conversationAwareness,
+                        enabled = isL2capConnected,
                         onCheckedChange = onToggleConversationAwareness,
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -389,13 +393,18 @@ private fun SettingSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     ListItem(
         headlineContent = { Text(title) },
         supportingContent = { Text(subtitle) },
         trailingContent = {
-            Switch(checked = checked, onCheckedChange = onCheckedChange)
+            Switch(
+                checked = checked,
+                enabled = enabled,
+                onCheckedChange = onCheckedChange,
+            )
         },
     )
 }

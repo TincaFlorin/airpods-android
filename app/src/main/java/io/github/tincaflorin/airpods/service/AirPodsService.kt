@@ -1,5 +1,6 @@
 package io.github.tincaflorin.airpods.service
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -17,6 +18,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -133,10 +135,16 @@ class AirPodsService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        AirPodsRuntime.serviceInstance = this
         notificationManager = getSystemService(NotificationManager::class.java)
         createNotificationChannels()
 
+        if (!hasConnectPermission(this)) {
+            Log.w("AirPodsService", "BLUETOOTH_CONNECT permission missing; stopping service")
+            stopSelf()
+            return
+        }
+
+        AirPodsRuntime.serviceInstance = this
         val btAdapter = getSystemService(BluetoothManager::class.java)?.adapter
         prefs = AirPodsPreferences(this)
         l2cap = L2capAapClient(btAdapter, serviceScope)
@@ -151,6 +159,7 @@ class AirPodsService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (AirPodsRuntime.serviceInstance !== this) return START_NOT_STICKY
         when (intent?.action) {
             ACTION_CYCLE_MODE -> cycleMode()
             ACTION_REFRESH -> refreshDevicesAndConnect()
@@ -161,13 +170,15 @@ class AirPodsService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        AirPodsRuntime.serviceInstance = null
+        if (AirPodsRuntime.serviceInstance === this) {
+            AirPodsRuntime.serviceInstance = null
+        }
         if (receiverRegistered) {
             runCatching { unregisterReceiver(bluetoothReceiver) }
             receiverRegistered = false
         }
-        bleScanner.stop()
-        l2cap.disconnect()
+        if (::bleScanner.isInitialized) bleScanner.stop()
+        if (::l2cap.isInitialized) l2cap.disconnect()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -481,7 +492,15 @@ class AirPodsService : Service() {
         private const val LOW_BATTERY_THRESHOLD = 20
         private const val LOW_BATTERY_RESET_THRESHOLD = 25
 
+        fun hasConnectPermission(context: Context): Boolean =
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                ) == PackageManager.PERMISSION_GRANTED
+
         fun start(context: Context) {
+            if (!hasConnectPermission(context)) return
             val intent = Intent(context, AirPodsService::class.java)
             context.startForegroundService(intent)
         }

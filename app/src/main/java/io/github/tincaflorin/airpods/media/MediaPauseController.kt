@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioManager
 import android.os.SystemClock
 import android.view.KeyEvent
+import io.github.tincaflorin.airpods.protocol.AapProtocol.EAR_DISCONNECTED
 import io.github.tincaflorin.airpods.protocol.AapProtocol.EAR_IN_CASE
 import io.github.tincaflorin.airpods.protocol.AapProtocol.EAR_IN_EAR
 import io.github.tincaflorin.airpods.protocol.AapProtocol.EAR_OUT_OF_EAR
@@ -21,7 +22,7 @@ class MediaPauseController(context: Context) {
         val (primary, secondary) = ears
         val bothIn = primary == EAR_IN_EAR && secondary == EAR_IN_EAR
         val anyIn = primary == EAR_IN_EAR || secondary == EAR_IN_EAR
-        val bothInCase = primary == EAR_IN_CASE && secondary == EAR_IN_CASE
+        val bothStored = isStoredOrDisconnected(primary) && isStoredOrDisconnected(secondary)
 
         if (!autoPauseEnabled) {
             pausedByUs = false
@@ -40,12 +41,15 @@ class MediaPauseController(context: Context) {
                     resumeIfPausedByUs()
                 }
             }
-            if (bothInCase) {
+            if (bothStored) {
                 pausedByUs = false
             }
         }
         lastEars = ears
     }
+
+    private fun isStoredOrDisconnected(earState: Int): Boolean =
+        earState == EAR_IN_CASE || earState == EAR_DISCONNECTED
 
     fun reset() {
         lastEars = null
