@@ -129,11 +129,14 @@ object AapProtocol {
             pods[podId] = PodEntry(level, status)
             i += 5
         }
-        if (pods.isEmpty()) return null
+        val left = pods[POD_LEFT]
+        val right = pods[POD_RIGHT]
+        val casePod = pods[POD_CASE]
+        if (left == null && right == null && casePod == null) return null
         return BatterySnapshot(
-            left = pods[POD_LEFT],
-            right = pods[POD_RIGHT],
-            casePod = pods[POD_CASE],
+            left = left,
+            right = right,
+            casePod = casePod,
             isBle = false,
         )
     }
@@ -170,7 +173,7 @@ object AapProtocol {
             val nextOffset = if (
                 knownLen != null &&
                 offset + knownLen <= data.size &&
-                (offset + knownLen == data.size || hasPacketHeaderAt(data, offset + knownLen))
+                (offset + knownLen == data.size || data.startsWithAt(AAP_PACKET_PREFIX, offset + knownLen))
             ) {
                 offset + knownLen
             } else {
@@ -198,7 +201,7 @@ object AapProtocol {
 
     private fun findNextPacketHeader(data: ByteArray, fromIndex: Int): Int? {
         for (i in fromIndex..data.size - 4) {
-            if (hasPacketHeaderAt(data, i)) return i
+            if (data.startsWithAt(AAP_PACKET_PREFIX, i)) return i
         }
         return null
     }

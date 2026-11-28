@@ -19,6 +19,7 @@ Run from the repository root. Set `ANDROID_HOME` if `local.properties` is not pr
 ./gradlew lintVitalRelease
 ./gradlew assembleDebug
 ./gradlew bundleRelease
+adb logcat -v time -s AirPodsL2cap AirPodsBle AirPodsService
 ```
 
 - Release builds enable R8 minification and resource shrinking (`app/proguard-rules.pro`). Do not commit `keystore.properties`, `*.jks`, or `local.properties`.
@@ -28,7 +29,7 @@ Run from the repository root. Set `ANDROID_HOME` if `local.properties` is not pr
 - `app/src/main/java/io/github/tincaflorin/airpods/protocol/AapProtocol.kt`
   - Pure-Kotlin AAP (L2CAP PSM `0x1001`) and Apple BLE Proximity Pairing (`0x004C` / `0x0719`) constants, packet builders, and parsers.
   - **Keep `AapProtocol.kt` free of Android framework imports** so all protocol logic stays JVM unit-testable in `app/src/test/java/io/github/tincaflorin/airpods/AapProtocolTest.kt`.
-  - Coalesced L2CAP reads must be split via `splitAapPackets` before dispatching individual frames.
+  - Coalesced L2CAP reads must be split via `splitAapPackets` before dispatching individual frames; `parseAapBattery` ignores `count == 0`/empty payloads, and `EAR_DISCONNECTED = 3` represents buds sealed in a closed case.
 - `app/src/main/java/io/github/tincaflorin/airpods/bluetooth/L2capAapClient.kt`
   - Classic L2CAP socket client using `HiddenApiBypass` for `BluetoothDevice.createInsecureL2capSocket(0x1001)` (falling back to `createL2capSocket(0x1001)`) and `BluetoothDevice.isConnected()` link checks.
   - Only opens L2CAP when the device link is active (waiting `500 ms` after `ACTION_ACL_CONNECTED` to settle), requires `HANDSHAKE_ACK_HEADER` before marking `ConnectionState.Connected` (with a `1 s` retry / `2 s` timeout watchdog), and logs under `AirPodsL2cap`.
@@ -38,7 +39,7 @@ Run from the repository root. Set `ANDROID_HOME` if `local.properties` is not pr
   - Passive BLE fallback scanner (`SCAN_MODE_BALANCED`, RSSI >= `-75` dBm, tag `AirPodsBle`), active only while L2CAP is disconnected and Bluetooth is enabled.
   - Reset `scanning = false` on `stop()` and `onScanFailed()`.
 - `app/src/main/java/io/github/tincaflorin/airpods/service/AirPodsService.kt`
-  - Foreground service (`connectedDevice`) owning `L2capAapClient`, `BleBatteryScanner`, `MediaPauseController`, `AirPodsPreferences`, notifications, and the Bluetooth `BroadcastReceiver` (`ACTION_STATE_CHANGED`, `ACTION_ACL_CONNECTED`, `ACTION_ACL_DISCONNECTED`, A2DP/Headset connection changes).
+  - Foreground service (`connectedDevice`, guarded by `hasConnectPermission` on Android 12+ / `targetSdk = 36`) owning `L2capAapClient`, `BleBatteryScanner`, `MediaPauseController`, `AirPodsPreferences`, notifications, and the Bluetooth `BroadcastReceiver` (`ACTION_STATE_CHANGED`, `ACTION_ACL_CONNECTED`, `ACTION_ACL_DISCONNECTED`, A2DP/Headset connection changes).
   - Exposes live state via `AirPodsRuntime.state` (`StateFlow<AirPodsUiState>`).
   - Syncs Quick Settings tile via `TileService.requestListeningState`.
 - `app/src/main/java/io/github/tincaflorin/airpods/media/MediaPauseController.kt`
@@ -46,10 +47,10 @@ Run from the repository root. Set `ANDROID_HOME` if `local.properties` is not pr
 - `app/src/main/java/io/github/tincaflorin/airpods/data/AirPodsPreferences.kt`
   - Jetpack DataStore persistence for selected MAC, per-MAC listening mode, auto-pause, and low-battery alerts.
 - `app/src/main/java/io/github/tincaflorin/airpods/MainActivity.kt` & `ui/AirPodsScreen.kt`
-  - Compose Material 3 UI (`AirPodsTheme` with Dynamic Color on Android 12+).
+  - Compose Material 3 UI (`AirPodsTheme` with Dynamic Color on Android 12+); L2CAP-backed controls (`Noise Control`, `Conversation Awareness`) are enabled only while `ConnectionState.Connected`.
   - Bluetooth permissions (`BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN`) gate starting `AirPodsService`; `POST_NOTIFICATIONS` is requested alongside them but must not block Bluetooth functionality if declined.
 - `app/src/main/java/io/github/tincaflorin/airpods/tile/AirPodsTileService.kt`
-  - Pixel Quick Settings tile for cycling listening modes.
+  - Pixel Quick Settings tile for cycling listening modes; opens `MainActivity` instead of starting `AirPodsService` if `BLUETOOTH_CONNECT` is not granted.
 
 ## Conventions & Guardrails
 
