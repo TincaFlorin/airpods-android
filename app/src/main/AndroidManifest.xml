@@ -46,7 +46,7 @@
         <service
             android:name=".tile.AirPodsTileService"
             android:exported="true"
-            android:icon="@android:drawable/stat_sys_headset"
+            android:icon="@drawable/ic_airpods_tile"
             android:label="@string/tile_label"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>

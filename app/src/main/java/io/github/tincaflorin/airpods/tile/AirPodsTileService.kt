@@ -3,10 +3,12 @@ package io.github.tincaflorin.airpods.tile
 import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import io.github.tincaflorin.airpods.MainActivity
+import io.github.tincaflorin.airpods.R
 import io.github.tincaflorin.airpods.bluetooth.L2capAapClient.ConnectionState
 import io.github.tincaflorin.airpods.service.AirPodsRuntime
 import io.github.tincaflorin.airpods.service.AirPodsService
@@ -60,6 +62,7 @@ class AirPodsTileService : TileService() {
         val tile = qsTile ?: return
         val st = AirPodsRuntime.state.value
         val connected = st.connectionState is ConnectionState.Connected
+        tile.icon = Icon.createWithResource(this, R.drawable.ic_airpods_tile)
         tile.label = st.detectedModel.displayName
         tile.subtitle = when {
             !st.detectedModel.supportsNoiseControl -> if (connected) "Connected" else "Disconnected"
