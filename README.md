@@ -2,6 +2,8 @@
 
 Native Kotlin + Jetpack Compose **Material 3** (Material You Dynamic Color) Android companion app mirroring **AirPods KDE Controller**.
 
+> **Tested Hardware:** This app has been tested only on a **Pixel 10 Pro** using **AirPods Pro 2**. Other devices and AirPods models have not been verified on physical hardware.
+
 ## Features
 
 - **Pixel Material You UI**: Dynamic Color theming from your Pixel wallpaper, adaptive battery cards (Left/Right/Case for earbuds or single Headset card for AirPods Max), Material 3 segmented controls for supported listening modes (`Off`, `ANC`, `Transparency`, `Adaptive`), and Pixel-style switch settings (`Noise Control`, `Adaptive`, and `Conversation Awareness` are automatically hidden on models that don't support them, and active controls require an L2CAP connection).

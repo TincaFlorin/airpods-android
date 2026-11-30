@@ -9,6 +9,7 @@ Single-module (`:app`) Android application written in Kotlin + Jetpack Compose (
 - **Package**: `io.github.tincaflorin.airpods`
 - **SDK**: `minSdk = 31`, `compileSdk = 36`, `targetSdk = 36`, JVM target `17`
 - **Gradle**: Gradle wrapper (`./gradlew`, Gradle 9.1.0), AGP `8.9.1`, Kotlin `2.1.20`
+- **Tested Hardware**: Tested only on **Pixel 10 Pro** using **AirPods Pro 2** (other devices and AirPods models are unverified on hardware).
 
 ## Build, Test, and Lint Commands
 
