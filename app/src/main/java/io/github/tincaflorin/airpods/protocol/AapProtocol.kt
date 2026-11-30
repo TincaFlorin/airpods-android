@@ -195,6 +195,20 @@ object AapProtocol {
                 ?: headset
                 ?: left
                 ?: right
+
+        /** Formats a concise human-readable battery summary for notifications and Quick Settings UI. */
+        fun formatSummary(isHeadset: Boolean): String {
+            fun fmt(name: String, entry: PodEntry?): String = when {
+                entry == null || entry.isDisconnected -> "$name: —"
+                entry.isCharging -> "$name: ${entry.level}% ⚡"
+                else -> "$name: ${entry.level}%"
+            }
+            return if (isHeadset) {
+                fmt("Battery", resolveHeadset())
+            } else {
+                "${fmt("L", left)} · ${fmt("R", right)} · ${fmt("Case", casePod)}"
+            }
+        }
     }
 
     fun conversationAwarenessPacket(enabled: Boolean): ByteArray = byteArrayOf(

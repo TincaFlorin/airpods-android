@@ -21,8 +21,8 @@ android {
         applicationId = "io.github.tincaflorin.airpods"
         minSdk = 31 // Android 12+: Material You Dynamic Color & modern Bluetooth permissions
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

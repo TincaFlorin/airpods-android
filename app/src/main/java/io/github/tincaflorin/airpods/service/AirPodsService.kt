@@ -493,25 +493,13 @@ class AirPodsService : Service() {
         val st = AirPodsRuntime.state.value
         val modelName = st.detectedModel.displayName
         val modeLabel = st.activeMode?.label ?: "—"
-        val battText = st.battery?.let { b ->
-            val fmt = { name: String, p: PodEntry? ->
-                when {
-                    p == null || p.isDisconnected -> "$name: —"
-                    p.isCharging -> "$name: ${p.level}% ⚡"
-                    else -> "$name: ${p.level}%"
-                }
+        val battText = st.battery?.formatSummary(st.detectedModel.isHeadset)
+            ?: when (val c = st.connectionState) {
+                is ConnectionState.Waiting -> c.reason
+                ConnectionState.Connecting -> "Connecting…"
+                ConnectionState.Connected -> "Connected — awaiting battery"
+                ConnectionState.Disconnected -> "Disconnected"
             }
-            if (st.detectedModel.isHeadset) {
-                fmt("Battery", b.resolveHeadset())
-            } else {
-                "${fmt("L", b.left)} · ${fmt("R", b.right)} · ${fmt("Case", b.casePod)}"
-            }
-        } ?: when (val c = st.connectionState) {
-            is ConnectionState.Waiting -> c.reason
-            ConnectionState.Connecting -> "Connecting…"
-            ConnectionState.Connected -> "Connected — awaiting battery"
-            ConnectionState.Disconnected -> "Disconnected"
-        }
 
         val openIntent = PendingIntent.getActivity(
             this,
@@ -571,7 +559,11 @@ class AirPodsService : Service() {
         fun start(context: Context) {
             if (!hasConnectPermission(context)) return
             val intent = Intent(context, AirPodsService::class.java)
-            context.startForegroundService(intent)
+            runCatching {
+                context.startForegroundService(intent)
+            }.onFailure { err ->
+                Log.w("AirPodsService", "Unable to start foreground service: ${err.message}")
+            }
         }
     }
 }
