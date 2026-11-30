@@ -41,6 +41,7 @@ import io.github.tincaflorin.airpods.protocol.AapProtocol.PodEntry
 import io.github.tincaflorin.airpods.tile.AirPodsTileService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -97,6 +98,7 @@ class AirPodsService : Service() {
     private val lowNotifiedPods = mutableSetOf<Int>()
     private var receiverRegistered = false
     private var modelConfirmedByL2cap = false
+    private var selectDeviceJob: Job? = null
 
     private val bluetoothReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -220,7 +222,8 @@ class AirPodsService : Service() {
 
     fun selectDevice(mac: String, force: Boolean = true) {
         if (mac.isBlank()) return
-        serviceScope.launch {
+        selectDeviceJob?.cancel()
+        selectDeviceJob = serviceScope.launch {
             val switchingDevice = !mac.equals(AirPodsRuntime.state.value.selectedMac, ignoreCase = true)
             prefs.setSelectedMac(mac)
             val deviceName = AirPodsRuntime.state.value.devices
@@ -247,7 +250,7 @@ class AirPodsService : Service() {
                     isModeCached = effectiveMode != null && !l2cap.isConnected(),
                 )
             }
-            if (!l2cap.isConnected()) bleScanner.start()
+            if (!l2cap.isConnected()) startBleScanIfPermitted()
             updatePersistentNotification()
             requestTileRefresh()
         }
@@ -307,7 +310,7 @@ class AirPodsService : Service() {
                     bleScanner.stop()
                 } else {
                     mediaController.reset()
-                    bleScanner.start()
+                    startBleScanIfPermitted()
                 }
                 AirPodsRuntime.update {
                     it.copy(
@@ -403,29 +406,31 @@ class AirPodsService : Service() {
         l2cap.requestStatusRefresh()
     }
 
+    private fun startBleScanIfPermitted() {
+        if (hasScanPermission(this)) {
+            bleScanner.start()
+        }
+    }
+
     private fun handleBattery(snapshot: BatterySnapshot) {
+        if (snapshot.isBle && AirPodsRuntime.state.value.selectedMac.isBlank()) return
         val rawCase = snapshot.casePod
         val resolvedCase = if (rawCase != null && !rawCase.isDisconnected) {
-            lastCase = rawCase
+            // Only cache case battery from L2CAP-verified sessions so unauthenticated BLE cannot poison state.
+            if (!snapshot.isBle) {
+                lastCase = rawCase
+            }
             rawCase
         } else {
             lastCase?.let { PodEntry(it.level, AapProtocol.STATUS_DISCHARGING) }
         }
         val resolved = snapshot.copy(casePod = resolvedCase)
         AirPodsRuntime.update { current ->
-            val updatedModel = if (
-                !modelConfirmedByL2cap &&
-                snapshot.isBle &&
-                snapshot.detectedModel != null &&
-                current.detectedModel == AirPodsModel.UNKNOWN
-            ) {
-                snapshot.detectedModel
-            } else {
-                current.detectedModel
-            }
-            current.copy(battery = resolved, detectedModel = updatedModel)
+            current.copy(battery = resolved)
         }
-        checkLowBattery(resolved)
+        if (!resolved.isBle) {
+            checkLowBattery(resolved)
+        }
         updatePersistentNotification()
     }
 
@@ -514,6 +519,14 @@ class AirPodsService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val publicNotification = NotificationCompat.Builder(this, CHANNEL_STATUS)
+            .setSmallIcon(android.R.drawable.stat_sys_headset)
+            .setContentTitle("AirPods Controller")
+            .setContentText("Unlock device to view battery or change listening mode")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+
         val title = if (st.detectedModel.supportsNoiseControl) "$modelName · $modeLabel" else modelName
         val builder = NotificationCompat.Builder(this, CHANNEL_STATUS)
             .setSmallIcon(android.R.drawable.stat_sys_headset)
@@ -522,6 +535,8 @@ class AirPodsService : Service() {
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
         if (st.detectedModel.supportsNoiseControl) {
             builder.addAction(0, "Cycle Mode", cycleIntent)
         }
@@ -533,6 +548,7 @@ class AirPodsService : Service() {
             .setSmallIcon(android.R.drawable.stat_sys_warning)
             .setContentTitle("AirPods Low Battery")
             .setContentText("$label battery is at $level%.")
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
             .build()
         notificationManager.notify(NOTIFICATION_ALERT_BASE_ID + podId, notification)
@@ -554,6 +570,13 @@ class AirPodsService : Service() {
                 ContextCompat.checkSelfPermission(
                     context,
                     Manifest.permission.BLUETOOTH_CONNECT,
+                ) == PackageManager.PERMISSION_GRANTED
+
+        fun hasScanPermission(context: Context): Boolean =
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_SCAN,
                 ) == PackageManager.PERMISSION_GRANTED
 
         fun start(context: Context) {

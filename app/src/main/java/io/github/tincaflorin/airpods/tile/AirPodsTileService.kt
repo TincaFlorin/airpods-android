@@ -59,6 +59,14 @@ class AirPodsTileService : TileService() {
     override fun onClick() {
         super.onClick()
         Log.d("AirPodsTile", "onClick")
+        if (isLocked && isSecure) {
+            unlockAndRun { openTileDialog() }
+        } else {
+            openTileDialog()
+        }
+    }
+
+    private fun openTileDialog() {
         val hasPermission = AirPodsService.hasConnectPermission(this)
         if (hasPermission) {
             val service = AirPodsRuntime.serviceInstance

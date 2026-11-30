@@ -98,7 +98,9 @@ class L2capAapClient(
 
     init {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            runCatching { HiddenApiBypass.addHiddenApiExemptions("Landroid/bluetooth/") }
+            runCatching {
+                HiddenApiBypass.addHiddenApiExemptions("Landroid/bluetooth/BluetoothDevice;")
+            }
         }
     }
 
@@ -132,6 +134,13 @@ class L2capAapClient(
                     continue
                 }
 
+                if (device.bondState != BluetoothDevice.BOND_BONDED) {
+                    wasDisconnected = true
+                    _connectionState.value = ConnectionState.Waiting("Device is not paired")
+                    withTimeoutOrNull(DISCONNECTED_POLL_MS) { reconnectSignal.receive() }
+                    continue
+                }
+
                 val linkConnected = isDeviceConnected(device)
                 if (linkConnected == false) {
                     wasDisconnected = true
@@ -151,11 +160,8 @@ class L2capAapClient(
                 _connectionState.value = ConnectionState.Connecting
                 var socket: BluetoothSocket? = null
                 try {
-                    Log.d(TAG, "Opening L2CAP 0x1001 to $mac")
-                    socket = openL2capSocket(device)
-                    connectingSocket = socket
-                    socket.connect()
-                    connectingSocket = null
+                    Log.d(TAG, "Opening L2CAP 0x1001 to ${redactMac(mac)}")
+                    socket = connectL2capSocket(device, seq)
                     reconnectSignal.tryReceive()
                     if (connectSeq.get() != seq) {
                         runCatching { socket.close() }
@@ -214,7 +220,7 @@ class L2capAapClient(
 
     fun onBluetoothConnected(mac: String, settle: Boolean = false) {
         if (!mac.equals(targetMac, ignoreCase = true) || isConnected()) return
-        Log.d(TAG, "Bluetooth link connected for $mac (settle=$settle)")
+        Log.d(TAG, "Bluetooth link connected for ${redactMac(mac)} (settle=$settle)")
         if (settle) {
             aclSettlePending = true
         }
@@ -227,7 +233,7 @@ class L2capAapClient(
 
     fun onAclDisconnected(mac: String) {
         if (!mac.equals(targetMac, ignoreCase = true)) return
-        Log.d(TAG, "ACL disconnected for $mac")
+        Log.d(TAG, "ACL disconnected for ${redactMac(mac)}")
         aclSettlePending = false
         if (activeSocket != null || connectingSocket != null) {
             closeSocket()
@@ -391,16 +397,41 @@ class L2capAapClient(
         method.invoke(device) as? Boolean
     }.getOrNull()
 
-    private fun openL2capSocket(device: BluetoothDevice): BluetoothSocket {
-        // Android 16 QPR3+ / 17+ expose Classic L2CAP PSM sockets internally on BluetoothDevice
-        for (methodName in listOf("createInsecureL2capSocket", "createL2capSocket")) {
-            val result = runCatching {
+    @SuppressLint("MissingPermission")
+    private fun connectL2capSocket(device: BluetoothDevice, seq: Int): BluetoothSocket {
+        // Prefer encrypted/authenticated L2CAP socket first, falling back to insecure L2CAP
+        // when AirPods / Android builds only permit PSM 0x1001 over the bonded ACL link.
+        var lastError: Throwable? = null
+        for (methodName in listOf("createL2capSocket", "createInsecureL2capSocket")) {
+            if (connectSeq.get() != seq) throw IOException("Connect cancelled")
+            val sock = try {
                 val method = BluetoothDevice::class.java.getMethod(methodName, Int::class.javaPrimitiveType)
                 method.invoke(device, AapProtocol.AAP_PSM) as BluetoothSocket
+            } catch (err: Throwable) {
+                lastError = err
+                continue
             }
-            if (result.isSuccess) return result.getOrThrow()
+            try {
+                connectingSocket = sock
+                sock.connect()
+                connectingSocket = null
+                return sock
+            } catch (err: Throwable) {
+                connectingSocket = null
+                runCatching { sock.close() }
+                lastError = err
+                if (connectSeq.get() != seq || isDeviceConnected(device) == false) {
+                    throw err
+                }
+                Log.d(TAG, "$methodName failed (${err.javaClass.simpleName}); trying fallback")
+            }
         }
-        throw NoSuchMethodException("BluetoothDevice.createInsecureL2capSocket(int) unavailable")
+        throw lastError ?: NoSuchMethodException("BluetoothDevice.createInsecureL2capSocket(int) unavailable")
+    }
+
+    private fun redactMac(mac: String): String {
+        val trimmed = mac.trim()
+        return if (trimmed.length >= 5) "**:**:**:**:${trimmed.takeLast(5)}" else "***"
     }
 
     private fun closeSocket() {

@@ -26,7 +26,7 @@ class BleBatteryScanner(private val adapter: BluetoothAdapter?) {
 
     private val callback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            if (result.rssi != 0 && result.rssi < BLE_MIN_RSSI) return
+            if (result.rssi == 0 || result.rssi < BLE_MIN_RSSI) return
             val mfg = result.scanRecord?.getManufacturerSpecificData(AapProtocol.APPLE_MANUFACTURER_ID)
                 ?: return
             AapProtocol.parseBleBattery(mfg)?.let { _battery.tryEmit(it) }
