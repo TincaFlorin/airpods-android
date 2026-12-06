@@ -50,9 +50,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import io.github.tincaflorin.airpods.BuildConfig
 import io.github.tincaflorin.airpods.bluetooth.L2capAapClient.ConnectionState
 import io.github.tincaflorin.airpods.protocol.AapProtocol
 import io.github.tincaflorin.airpods.protocol.AapProtocol.AirPodsModel
@@ -299,6 +301,16 @@ fun AirPodsScreen(
                     )
                 }
             }
+
+            Text(
+                text = "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+            )
 
             Spacer(modifier = Modifier.height(12.dp))
         }
