@@ -11,6 +11,7 @@ import io.github.tincaflorin.airpods.protocol.AapProtocol.AirPodsModel
 import io.github.tincaflorin.airpods.protocol.AapProtocol.BatterySnapshot
 import io.github.tincaflorin.airpods.protocol.AapProtocol.ListeningMode
 import io.github.tincaflorin.airpods.protocol.AapProtocol.startsWith
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,6 +29,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.IOException
+import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -70,8 +72,15 @@ class L2capAapClient(
     private val reconnectSignal = Channel<Unit>(Channel.CONFLATED)
     private val writeLock = Any()
     private val handshakeLock = Any()
+    private val socketLock = Any()
+
+    @Volatile
     private var ioJob: Job? = null
+
+    @Volatile
     private var handshakeWatchdogJob: Job? = null
+
+    @Volatile
     private var notifyFallbackJob: Job? = null
 
     @Volatile
@@ -168,7 +177,13 @@ class L2capAapClient(
                         return@launch
                     }
 
-                    activeSocket = socket
+                    activeSocket = synchronized(socketLock) {
+                        if (connectSeq.get() != seq) {
+                            runCatching { socket.close() }
+                            return@launch
+                        }
+                        socket
+                    }
                     handshakeAcked = false
                     featuresSent = false
                     notifySent = false
@@ -183,6 +198,7 @@ class L2capAapClient(
                         _connectionState.value = ConnectionState.Waiting("Disconnected — reconnecting...")
                     }
                 } catch (err: Throwable) {
+                    if (err is CancellationException) throw err
                     if (connectSeq.get() == seq) {
                         val detail = err.message.orEmpty()
                         Log.w(TAG, "L2CAP connect/read error: ${err.javaClass.simpleName}: $detail")
@@ -202,10 +218,11 @@ class L2capAapClient(
                 } finally {
                     handshakeWatchdogJob?.cancel()
                     notifyFallbackJob?.cancel()
-                    connectingSocket = null
                     handshakeAcked = false
-                    if (activeSocket === socket) {
-                        activeSocket = null
+                    synchronized(socketLock) {
+                        if (activeSocket === socket) {
+                            activeSocket = null
+                        }
                     }
                     runCatching { socket?.close() }
                 }
@@ -408,16 +425,30 @@ class L2capAapClient(
                 val method = BluetoothDevice::class.java.getMethod(methodName, Int::class.javaPrimitiveType)
                 method.invoke(device, AapProtocol.AAP_PSM) as BluetoothSocket
             } catch (err: Throwable) {
-                lastError = err
+                lastError = (err as? InvocationTargetException)?.targetException ?: err
                 continue
             }
             try {
-                connectingSocket = sock
+                synchronized(socketLock) {
+                    if (connectSeq.get() != seq) {
+                        runCatching { sock.close() }
+                        throw IOException("Connect cancelled")
+                    }
+                    connectingSocket = sock
+                }
                 sock.connect()
-                connectingSocket = null
+                synchronized(socketLock) {
+                    if (connectingSocket === sock) {
+                        connectingSocket = null
+                    }
+                }
                 return sock
             } catch (err: Throwable) {
-                connectingSocket = null
+                synchronized(socketLock) {
+                    if (connectingSocket === sock) {
+                        connectingSocket = null
+                    }
+                }
                 runCatching { sock.close() }
                 lastError = err
                 if (connectSeq.get() != seq || isDeviceConnected(device) == false) {
@@ -438,10 +469,17 @@ class L2capAapClient(
         handshakeWatchdogJob?.cancel()
         notifyFallbackJob?.cancel()
         handshakeAcked = false
-        runCatching { connectingSocket?.close() }
-        connectingSocket = null
-        runCatching { activeSocket?.close() }
-        activeSocket = null
+        val (toCloseConnecting, toCloseActive) = synchronized(socketLock) {
+            val c = connectingSocket
+            val a = activeSocket
+            connectingSocket = null
+            activeSocket = null
+            c to a
+        }
+        runCatching { toCloseConnecting?.close() }
+        if (toCloseActive !== toCloseConnecting) {
+            runCatching { toCloseActive?.close() }
+        }
     }
 
     companion object {

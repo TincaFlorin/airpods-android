@@ -78,7 +78,8 @@ class AirPodsTileService : TileService() {
         }
 
         activeDialog?.dismiss()
-        val dialog = createQuickModeDialog(
+        lateinit var dialog: Dialog
+        dialog = createQuickModeDialog(
             context = this,
             hasPermission = hasPermission,
             onSelectMode = { mode -> AirPodsRuntime.serviceInstance?.selectMode(mode) },
@@ -90,9 +91,22 @@ class AirPodsTileService : TileService() {
                     ?: AirPodsService.start(this)
             },
             onOpenApp = { openMainActivity() },
+            onDismissed = {
+                if (activeDialog === dialog) {
+                    activeDialog = null
+                }
+            },
         )
         activeDialog = dialog
-        showDialog(dialog)
+        runCatching {
+            showDialog(dialog)
+        }.onFailure { err ->
+            Log.w("AirPodsTile", "Unable to show quick mode dialog: ${err.message}")
+            if (activeDialog === dialog) {
+                activeDialog = null
+            }
+            runCatching { dialog.dismiss() }
+        }
         refreshTile()
     }
 

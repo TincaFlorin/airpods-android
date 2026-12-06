@@ -156,7 +156,13 @@ class AirPodsService : Service() {
         bleScanner = BleBatteryScanner(btAdapter)
         mediaController = MediaPauseController(this)
 
-        startForegroundNotification()
+        if (!startForegroundNotification()) {
+            if (AirPodsRuntime.serviceInstance === this) {
+                AirPodsRuntime.serviceInstance = null
+            }
+            stopSelf()
+            return
+        }
         registerBluetoothReceiver()
         observePreferences()
         observeTransport()
@@ -215,8 +221,31 @@ class AirPodsService : Service() {
                 ?: paired.firstOrNull { it.name.contains("airpods", ignoreCase = true) }
                 ?: paired.firstOrNull()
 
-            AirPodsRuntime.update { it.copy(devices = paired, selectedMac = chosen?.mac.orEmpty()) }
-            chosen?.let { selectDevice(it.mac, force = false) }
+            if (chosen != null) {
+                AirPodsRuntime.update { it.copy(devices = paired) }
+                selectDevice(chosen.mac, force = false)
+            } else {
+                selectDeviceJob?.cancel()
+                l2cap.disconnect()
+                bleScanner.stop()
+                lastCase = null
+                lowNotifiedPods.clear()
+                modelConfirmedByL2cap = false
+                mediaController.reset()
+                AirPodsRuntime.update {
+                    it.copy(
+                        devices = emptyList(),
+                        selectedMac = "",
+                        detectedModel = AirPodsModel.UNKNOWN,
+                        battery = null,
+                        activeMode = null,
+                        isModeCached = false,
+                        conversationAwareness = false,
+                    )
+                }
+                updatePersistentNotification()
+                requestTileRefresh()
+            }
         }
     }
 
@@ -238,6 +267,7 @@ class AirPodsService : Service() {
                 lastCase = null
                 lowNotifiedPods.clear()
                 modelConfirmedByL2cap = false
+                mediaController.reset()
             }
             l2cap.connect(mac, force = force)
             AirPodsRuntime.update {
@@ -413,7 +443,16 @@ class AirPodsService : Service() {
     }
 
     private fun handleBattery(snapshot: BatterySnapshot) {
-        if (snapshot.isBle && AirPodsRuntime.state.value.selectedMac.isBlank()) return
+        if (snapshot.isBle) {
+            if (AirPodsRuntime.state.value.selectedMac.isBlank()) return
+            val currentModel = AirPodsRuntime.state.value.detectedModel
+            if (currentModel != AirPodsModel.UNKNOWN &&
+                snapshot.detectedModel != null &&
+                snapshot.detectedModel != currentModel
+            ) {
+                return
+            }
+        }
         val rawCase = snapshot.casePod
         val resolvedCase = if (rawCase != null && !rawCase.isDisconnected) {
             // Only cache case battery from L2CAP-verified sessions so unauthenticated BLE cannot poison state.
@@ -477,17 +516,21 @@ class AirPodsService : Service() {
         notificationManager.createNotificationChannel(alertChannel)
     }
 
-    private fun startForegroundNotification() {
+    private fun startForegroundNotification(): Boolean {
         val notification = buildStatusNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_STATUS_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-            )
-        } else {
-            startForeground(NOTIFICATION_STATUS_ID, notification)
-        }
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_STATUS_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                )
+            } else {
+                startForeground(NOTIFICATION_STATUS_ID, notification)
+            }
+        }.onFailure { err ->
+            Log.w("AirPodsService", "Unable to enter foreground: ${err.message}")
+        }.isSuccess
     }
 
     private fun updatePersistentNotification() {

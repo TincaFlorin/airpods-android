@@ -64,6 +64,7 @@ fun createQuickModeDialog(
     onToggleConversationAwareness: (Boolean) -> Unit,
     onReconnect: () -> Unit,
     onOpenApp: () -> Unit,
+    onDismissed: () -> Unit = {},
 ): Dialog {
     val dialog = Dialog(context)
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -103,7 +104,10 @@ fun createQuickModeDialog(
 
     dialog.setContentView(composeView)
     dialog.setOnShowListener { lifecycleOwner.onStart() }
-    dialog.setOnDismissListener { lifecycleOwner.onDestroy() }
+    dialog.setOnDismissListener {
+        lifecycleOwner.onDestroy()
+        onDismissed()
+    }
     return dialog
 }
 
